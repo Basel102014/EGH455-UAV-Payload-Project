@@ -1,7 +1,7 @@
 import st7735
 
 from fonts.ttf import RobotoMedium as UserFont
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 
 class LCDDisplay:
@@ -16,20 +16,18 @@ class LCDDisplay:
             rotation=270,
             spi_speed_hz=10_000_000,
         )
-
         self.display.begin()
 
         self.width = self.display.width
         self.height = self.display.height
 
         self.image = Image.new(
-            "RGB",
-            (self.width, self.height),
-            color=(0, 0, 0),
+            "RGB", (self.width, self.height), color=(0, 0, 0)
         )
-
         self.draw = ImageDraw.Draw(self.image)
+
         self.font = ImageFont.truetype(UserFont, 14)
+        self.small_font = ImageFont.truetype(UserFont, 11)
 
     def clear(self):
         """Clear the display."""
@@ -38,57 +36,93 @@ class LCDDisplay:
     def fill(self, colour):
         """Fill the entire display with an RGB colour."""
         self.draw.rectangle(
-            (0, 0, self.width, self.height),
-            fill=colour,
+            (0, 0, self.width, self.height), fill=colour
         )
-
         self.display.display(self.image)
 
     def show_text(self, lines):
         """Display one or more lines of text."""
-
         if isinstance(lines, str):
             lines = [lines]
 
         self.draw.rectangle(
-            (0, 0, self.width, self.height),
-            fill=(0, 0, 0),
+            (0, 0, self.width, self.height), fill=(0, 0, 0)
         )
 
-        x = 2
-        y = 2
-        line_height = 16
-
-        for line in lines:
+        for index, line in enumerate(lines):
             self.draw.text(
-                (x, y),
+                (2, 2 + index * 16),
                 str(line),
                 font=self.font,
                 fill=(255, 255, 255),
             )
 
-            y += line_height
-
         self.display.display(self.image)
-        
-    def show_sensor_page(self, data):
-        self.show_text([
-            f"T: {data['temperature_c']:.1f} C",
-            f"H: {data['humidity_percent']:.1f} %",
-            f"P: {data['pressure_hpa']:.1f} hPa",
-            f"L: {data['light_lux']:.1f} lux",
-            f"OX: {data['oxidising_ohms'] / 1000:.1f} kOhm",
-            f"RED: {data['reducing_ohms'] / 1000:.1f} kOhm",
-            f"NH3: {data['nh3_ohms'] / 1000:.1f} kOhm",
-        ])
 
     def show_ip_page(self, ip_address):
-        self.show_text([
-            "PAYLOAD IP",
-            ip_address,
-        ])
+        """Display the payload's network IP address."""
+        self.show_text(["PAYLOAD IP", ip_address])
 
-    def show_camera_page(self, image):
-        """Display an image supplied by the IPS subsystem."""
-        image = image.resize((self.width, self.height))
-        self.display.display(image)
+    def show_camera_page(
+        self, image=None, pi_temperature_c=None, temperature_c=None
+    ):
+        """Display a PIL camera image alongside Pi and Enviro temperatures."""
+        self.draw.rectangle(
+            (0, 0, self.width, self.height), fill=(0, 0, 0)
+        )
+
+        # Reserve 54 pixels on the right for temperature readings.
+        camera_width = self.width - 54
+
+        if image is not None:
+            # Preserve aspect ratio without cropping or stretching.
+            frame = ImageOps.contain(
+                image.convert("RGB"),
+                (camera_width, self.height),
+                method=Image.Resampling.LANCZOS,
+            )
+
+            x = (camera_width - frame.width) // 2
+            y = (self.height - frame.height) // 2
+            self.image.paste(frame, (x, y))
+        else:
+            self.draw.text(
+                (2, 25),
+                "Waiting for",
+                font=self.small_font,
+                fill=(255, 255, 255),
+            )
+            self.draw.text(
+                (2, 40),
+                "camera",
+                font=self.small_font,
+                fill=(255, 255, 255),
+            )
+
+        self.draw.line(
+            (camera_width, 0, camera_width, self.height - 1),
+            fill=(80, 80, 80),
+        )
+
+        x = camera_width + 3
+
+        for label, value, y in [
+            ("Pi", pi_temperature_c, 3),
+            ("Env", temperature_c, 43),
+        ]:
+            text = "--" if value is None else f"{value:.1f}°C"
+
+            self.draw.text(
+                (x, y),
+                label,
+                font=self.small_font,
+                fill=(255, 255, 255),
+            )
+            self.draw.text(
+                (x, y + 15),
+                text,
+                font=self.small_font,
+                fill=(255, 255, 255),
+            )
+
+        self.display.display(self.image)
