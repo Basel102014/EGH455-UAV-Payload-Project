@@ -1,0 +1,42 @@
+"""
+UAV payload entry point. Run from the repo root:
+    python main.py            # real camera
+    python main.py --mock     # no camera: IPS produces fake detections (for developing other subsystems)
+
+Each subsystem runs in its own thread and shares data through shared.state.
+"""
+import argparse
+import time
+
+from shared.config import TAIP
+from subsystems.ips import IPS
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="EGH455 UAV payload")
+    p.add_argument("--mock", nargs="?", const="", default=None, metavar="IMAGE",
+                   help="Run IPS without a camera (optionally over IMAGE).")
+    a = p.parse_args()
+    if a.mock is not None:
+        TAIP.mock = True
+        TAIP.mock_image = a.mock or None
+
+    ips = IPS(TAIP)
+    ips.start()
+
+    # Other subsystems start here, each in its own thread, e.g.:
+    #   aqs = AQS(...); aqs.start()
+    #   drill = Drill(...); drill.start()
+    #   web.start_server(...)
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\nStopping...")
+    finally:
+        ips.stop()
+
+
+if __name__ == "__main__":
+    main()
