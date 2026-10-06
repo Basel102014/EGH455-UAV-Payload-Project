@@ -126,3 +126,16 @@ class LCDDisplay:
             )
 
         self.display.display(self.image)
+        
+    def invalid_camera_image(self):
+        image = Image.new("RGB", (160, 80))
+        draw = ImageDraw.Draw(image)
+
+        draw.text(
+            (80, 40),
+            "NO CAMERA\nIMAGE",
+            anchor="mm",
+            align="center",
+        )
+
+        return image

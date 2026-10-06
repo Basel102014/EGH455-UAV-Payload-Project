@@ -10,31 +10,44 @@ import time
 
 from shared.config import TAIP
 from subsystems.ips import IPS
+from subsystems.aqs import AirQualitySubsystem
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description="EGH455 UAV payload")
-    p.add_argument("--mock", nargs="?", const="", default=None, metavar="IMAGE",
-                   help="Run IPS without a camera (optionally over IMAGE).")
+    p.add_argument(
+        "--mock",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="IMAGE",
+        help="Run IPS without a camera (optionally over IMAGE).",
+    )
     a = p.parse_args()
+
     if a.mock is not None:
         TAIP.mock = True
         TAIP.mock_image = a.mock or None
 
     ips = IPS(TAIP)
+    aqs = AirQualitySubsystem()
+
     ips.start()
+    aqs.start()
 
     # Other subsystems start here, each in its own thread, e.g.:
-    #   aqs = AQS(...); aqs.start()
     #   drill = Drill(...); drill.start()
     #   web.start_server(...)
 
     try:
         while True:
             time.sleep(1)
+
     except KeyboardInterrupt:
         print("\nStopping...")
+
     finally:
+        aqs.stop()
         ips.stop()
 
 

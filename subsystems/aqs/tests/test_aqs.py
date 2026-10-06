@@ -3,7 +3,7 @@ import time
 from enviroplus import gas
 from PIL import Image, ImageDraw
 
-from subsystems.aqs.aqs import AirQualitySystem
+from subsystems.aqs.aqs import AirQualitySubsystem
 
 
 def make_camera_image(step=0):
@@ -112,7 +112,7 @@ def main():
     aqs = None
 
     try:
-        aqs = AirQualitySystem()
+        aqs = AirQualitySubsystem()
 
         check_page_functions(aqs)
         check_proximity_functions(aqs)

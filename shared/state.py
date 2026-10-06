@@ -119,5 +119,37 @@ class TaipState:
                 return None
             return dict(g)
 
+class AqsState:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._readings: dict = {}
+        self._requested_page: str | None = None
+
+    # ------------------------------------------------------------- writer (AQS only)
+    def publish(self, readings: dict) -> None:
+        """Publish the latest AQS sensor readings."""
+        with self._lock:
+            self._readings = copy.deepcopy(readings)
+
+    # ------------------------------------------------------------- reader (anyone)
+    def latest(self) -> dict:
+        """Return the latest AQS sensor readings."""
+        with self._lock:
+            return copy.deepcopy(self._readings)
+
+    # ------------------------------------------------------------- commands
+    def set_page(self, page: str) -> None:
+        """Request an LCD page change."""
+        with self._lock:
+            self._requested_page = page
+
+    def consume_page_request(self) -> str | None:
+        """Return and clear the latest LCD page request."""
+        with self._lock:
+            page = self._requested_page
+            self._requested_page = None
+            return page
+
 
 taip = TaipState()
+aqs = AqsState()
