@@ -1,1 +1,5 @@
 enviroplus
+# IPS (TAIP)
+depthai==3.9.0
+numpy
+opencv-python-headless

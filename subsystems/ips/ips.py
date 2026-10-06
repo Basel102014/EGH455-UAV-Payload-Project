@@ -1,0 +1,219 @@
+"""
+IPS (TAIP) subsystem: one thread that owns the OAK-D Lite.
+
+Per frame:
+    camera -> YOLO26 on the camera -> detection message -> Person B (analysis.py)
+           -> shared.state.taip: message, annotated JPEG (WVIS), LCD image (AQS), sighting events
+           -> logs/ips/
+
+Usage from main.py:
+    from shared.config import TAIP
+    from subsystems.ips import IPS
+    ips = IPS(TAIP); ips.start()   ...   ips.stop()
+
+If the camera drops out, the thread logs it, sets health status "error" and reconnects
+every TAIP.retry_s seconds, so the payload keeps running unattended.
+"""
+import threading
+import time
+import traceback
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from shared.state import taip
+from . import analysis
+from .render import Letterbox, annotate, encode_jpeg, lcd_image
+from .tracker import SightingTracker
+
+DEFAULT_LABELS = ["Closed", "Gauge", "Open"]
+
+
+def valve_state(label: str):
+    return label.lower() if label in ("Open", "Closed") else None
+
+
+class IPS:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.tracker = SightingTracker(cfg.log_dir, DEFAULT_LABELS, cfg.confirm_frames,
+                                       cfg.confirm_window, cfg.event_cooldown_s)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="ips", daemon=True)
+        self.lb = None
+        self.t_start = time.time()
+        self.frames = 0
+        self.fps, self._n, self._t = 0.0, 0, time.monotonic()
+        self._last_web = self._last_lcd = 0.0
+        self.analysis_errors = 0
+        self.status = "starting"
+
+    # ------------------------------------------------------------- lifecycle
+    def start(self) -> None:
+        taip.set_health({"status": "starting"})
+        self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        self._thread.join(timeout)
+        taip.set_health({**taip.health(), "status": "stopped"})
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self._run_mock() if self.cfg.mock else self._run_camera()
+            except Exception as e:
+                self.status = "error"
+                taip.set_health({"status": "error", "error": repr(e), "timestamp": time.time()})
+                print(f"[IPS] {e!r}; retrying in {self.cfg.retry_s} s", flush=True)
+                traceback.print_exc()
+                self._stop.wait(self.cfg.retry_s)
+
+    # ------------------------------------------------------------- per frame
+    def _tick_fps(self) -> None:
+        self._n += 1
+        dt = time.monotonic() - self._t
+        if dt >= 1.0:
+            self.fps, self._n, self._t = self._n / dt, 0, time.monotonic()
+
+    def _process(self, frame, message: dict) -> None:
+        self.frames += 1
+        cfg = self.cfg
+
+        # 1. Person B (never allowed to stop the detector)
+        try:
+            result = analysis.process_frame(frame, message) or {}
+        except Exception as e:
+            self.analysis_errors += 1
+            if self.analysis_errors <= 3 or self.analysis_errors % 100 == 0:
+                traceback.print_exc()
+            result = {"error": repr(e)}
+        message["analysis"] = result
+
+        health = {
+            "status": self.status, "timestamp": message["timestamp"], "fps": message["fps"],
+            "uptime_s": round(time.time() - self.t_start, 1), "frames": self.frames,
+            "conf_threshold": cfg.conf, "model": "mock" if cfg.mock else Path(cfg.archive).name,
+            "analysis_errors": self.analysis_errors,
+        }
+        taip.publish_message(message, health)
+
+        # 2. LCD image (throttled)
+        now = time.monotonic()
+        if now - self._last_lcd >= 1.0 / cfg.lcd_fps:
+            self._last_lcd = now
+            taip.publish_lcd(lcd_image(frame, message["detections"], self.lb))
+
+        # 3. Annotated JPEG for WVIS + sighting images (only encoded when needed)
+        web_due = now - self._last_web >= 1.0 / cfg.web_fps
+        if web_due or message["detections"]:
+            overlay = result.get("overlay_text", ()) if isinstance(result, dict) else ()
+            jpeg = encode_jpeg(annotate(self.lb.crop(frame).copy(), message["detections"], self.lb, overlay),
+                               cfg.jpeg_quality)
+            if web_due:
+                self._last_web = now
+                taip.publish_jpeg(jpeg)
+            for ev in self.tracker.update(message, jpeg):
+                taip.add_event(ev, jpeg)
+                print(f"[IPS] {ev['time']} TARGET {ev['label']} ({ev['confidence']:.0%})", flush=True)
+
+        # 4. Operation log (every 10 s)
+        self.tracker.log_operation(health)
+
+    # ------------------------------------------------------------- camera
+    def _camera_info(self, device):
+        """Intrinsics for the letterboxed frame Person B receives. Check ArUco distances
+        against a tape measure before trusting them."""
+        import depthai as dai
+        try:
+            calib = device.readCalibration()
+            sock = dai.CameraBoardSocket.CAM_A
+            m = np.array(calib.getCameraIntrinsics(sock, self.lb.w, self.lb.content_h), dtype=np.float64)
+            m[1][2] += self.lb.top  # principal point moves down by the padding bar
+            dist = np.array(calib.getDistortionCoefficients(sock), dtype=np.float64)
+            return {"camera_matrix": m, "dist_coeffs": dist,
+                    "frame_size": (self.lb.w, self.lb.h), "letterbox_top": self.lb.top}
+        except Exception as e:
+            print(f"[IPS] could not read camera calibration ({e!r}); analysis gets camera_info=None")
+            return None
+
+    def _run_camera(self) -> None:
+        import depthai as dai
+
+        cfg = self.cfg
+        if not Path(cfg.archive).exists():
+            raise FileNotFoundError(f"{cfg.archive} not found")
+        archive = dai.NNArchive(str(cfg.archive))
+
+        with dai.Pipeline() as pipeline:
+            camera = pipeline.create(dai.node.Camera).build()
+            det = pipeline.create(dai.node.DetectionNetwork).build(
+                camera, archive, fps=cfg.camera_fps, resizeMode=dai.ImgResizeMode.LETTERBOX)
+            det.setConfidenceThreshold(cfg.conf)
+            labels = det.getClasses() or DEFAULT_LABELS
+            self.tracker.ensure_labels(labels)
+            q_rgb = det.passthrough.createOutputQueue(maxSize=4, blocking=False)
+            q_det = det.out.createOutputQueue(maxSize=4, blocking=False)
+            pipeline.start()
+            device = pipeline.getDefaultDevice()
+            self.status = "running"
+            print(f"[IPS] running {Path(cfg.archive).name} on {device.getDeviceName()}", flush=True)
+
+            first = True
+            while pipeline.isRunning() and not self._stop.is_set():
+                img, dets = q_rgb.get(), q_det.get()
+                frame = img.getCvFrame()
+                if first:
+                    self.lb = Letterbox(frame.shape[1], frame.shape[0], cfg.content_aspect)
+                    analysis.setup(self._camera_info(device))
+                    first = False
+                self._tick_fps()
+                detections = []
+                for d in dets.detections:
+                    label = labels[d.label] if d.label < len(labels) else str(d.label)
+                    detections.append({
+                        "label": label, "confidence": round(float(d.confidence), 3),
+                        "bbox": [round(float(v), 4) for v in (d.xmin, d.ymin, d.xmax, d.ymax)],
+                        "valve_state": valve_state(label),
+                    })
+                self._process(frame, {"timestamp": time.time(), "frame_seq": dets.getSequenceNum(),
+                                      "fps": round(self.fps, 1), "detections": detections})
+            if not self._stop.is_set():
+                raise RuntimeError("camera pipeline stopped")
+
+    # ------------------------------------------------------------- mock
+    def _run_mock(self) -> None:
+        """Fake camera + detections (a new target every 3 s) for developing other subsystems."""
+        cfg, size = self.cfg, 640
+        if cfg.mock_image:
+            pic = cv2.imread(cfg.mock_image)
+            if pic is None:
+                raise FileNotFoundError(cfg.mock_image)
+        else:
+            pic = np.full((360, 640, 3), (70, 60, 50), np.uint8)
+            cv2.putText(pic, "MOCK CAMERA", (180, 190), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (200, 200, 200), 2)
+        self.lb = Letterbox(size, size, cfg.content_aspect)
+        frame = np.zeros((size, size, 3), np.uint8)
+        frame[self.lb.top:self.lb.top + self.lb.content_h] = cv2.resize(pic, (size, self.lb.content_h))
+        analysis.setup(None)
+        self.status = "running (mock)"
+        print("[IPS] mock mode: fake detections, no camera", flush=True)
+
+        cycle = [("Gauge", 0.92), ("Closed", 0.88), (None, 0), ("Open", 0.81), (None, 0)]
+        cy = 0.5
+        seq, t0 = 0, time.monotonic()
+        while not self._stop.is_set():
+            t = time.monotonic() - t0
+            label, conf = cycle[int(t // 3) % len(cycle)]
+            dets = []
+            if label:
+                cx = float(0.5 + 0.25 * np.sin(t))
+                dets.append({"label": label, "confidence": conf,
+                             "bbox": [round(cx - 0.1, 4), round(cy - 0.12, 4), round(cx + 0.1, 4), round(cy + 0.12, 4)],
+                             "valve_state": valve_state(label)})
+            self._tick_fps()
+            self._process(frame.copy(), {"timestamp": time.time(), "frame_seq": seq,
+                                         "fps": round(self.fps, 1), "detections": dets})
+            seq += 1
+            self._stop.wait(1 / cfg.camera_fps)
