@@ -26,7 +26,8 @@ class AirQualitySubsystem:
 
     PROXIMITY_TRIGGER = 1000
     PROXIMITY_RELEASE = 500
-    UPDATE_INTERVAL_S = 1.0
+    UPDATE_INTERVAL_SENSOR_S = 0.5
+    UPDATE_INTERVAL_DISPLAY_S = 0.1
 
     def __init__(self):
         self.bme280 = BME280Sensor()
@@ -39,9 +40,14 @@ class AirQualitySubsystem:
         self.ip_address = self.get_ip_address()
 
         self._stop = threading.Event()
-        self._thread = threading.Thread(
-            target=self._run,
-            name="aqs",
+        self._sensor_thread = threading.Thread(
+            target=self._run_sensor,
+            name="aqsSensor",
+            daemon=True,
+        )
+        self._display_thread = threading.Thread(
+            target=self._run_display,
+            name="aqsDisplay",
             daemon=True,
         )
 
@@ -49,24 +55,42 @@ class AirQualitySubsystem:
     # Lifecycle
 
     def start(self):
-        """Start the AQS background thread."""
-        self._thread.start()
+        """Start the AQS background threads."""
+        self._sensor_thread.start()
+        self._display_thread.start()
+        print("[AQS] Started background threads.")
 
     def stop(self, timeout=5.0):
-        """Request the AQS thread to stop and wait for it to finish."""
+        """Request the AQS threads to stop and wait for them to finish."""
         self._stop.set()
-        self._thread.join(timeout)
+        self._sensor_thread.join(timeout)
+        self._display_thread.join(timeout)
+        print("[AQS] Stopped background threads.")
 
-    def _run(self):
-        """Continuously read sensors, publish state and update the LCD."""
+    def _run_sensor(self):
+        """Continuously read sensors and publish state."""
         while not self._stop.is_set():
             sensor_data = self.read()
             sensor_data["timestamp"] = time.time()
-
+            print(
+                    f"[AQS] Sensor readings: "
+                    f"Env: {sensor_data['temperature_c']:.2f} C | "
+                    f"H: {sensor_data['humidity_percent']:.2f} % | "
+                    f"P: {sensor_data['pressure_hpa']:.2f} hPa | "
+                    f"Light: {sensor_data['light_lux']:.2f} lux | "
+                    f"Proximity: {sensor_data['proximity']}\n"
+                    f"[AQS] OX: {sensor_data['oxidising_ohms'] / 1000:.2f} kOhm | "
+                    f"RED: {sensor_data['reducing_ohms'] / 1000:.2f} kOhm | "
+                    f"NH3: {sensor_data['nh3_ohms'] / 1000:.2f} kOhm"
+                )
             # publish the latest sensor readings
             aqs_state.publish(sensor_data)
 
-            # Web commands take priority
+            self._stop.wait(self.UPDATE_INTERVAL_SENSOR_S)
+            
+    def _run_display(self):
+        while not self._stop.is_set():
+            sensor_data = aqs_state.latest()
             requested_page = aqs_state.consume_page_request()
 
             if requested_page is not None:
@@ -93,8 +117,8 @@ class AirQualitySubsystem:
                 sensor_data=sensor_data,
                 camera_image=camera_image,
             )
-
-            self._stop.wait(self.UPDATE_INTERVAL_S)
+            
+            self._stop.wait(self.UPDATE_INTERVAL_DISPLAY_S)
 
     # Sensors
 
@@ -134,9 +158,11 @@ class AirQualitySubsystem:
         if not self._proximity_active and proximity >= trigger:
             self.next_page()
             self._proximity_active = True
+            print(f"[AQS] Proximity triggered: {proximity} -> page {self.current_page}")
 
         elif self._proximity_active and proximity <= release:
             self._proximity_active = False
+            print(f"[AQS] Proximity released: {proximity}")
 
     def set_page(self, page):
         """Select an LCD page."""
@@ -144,6 +170,7 @@ class AirQualitySubsystem:
             raise ValueError(f"Invalid LCD page: {page}")
 
         self.current_page = page
+        print(f"[AQS] LCD page set to {self.current_page}")
 
     def next_page(self):
         """Cycle to the next LCD page."""
@@ -151,6 +178,7 @@ class AirQualitySubsystem:
         self.current_page = self.PAGES[
             (index + 1) % len(self.PAGES)
         ]
+        print(f"[AQS] LCD page set to {self.current_page}")
 
     # Display
 
