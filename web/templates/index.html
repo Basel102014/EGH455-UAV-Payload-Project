@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>UAVPayload&#7488;&#7462;&#7480; &mdash; Ground Control Station</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+<!-- Vendored locally (static/js/vendor/) rather than loaded from a CDN: a blocked CDN
+     (common on locked-down university/corporate networks) throws a ReferenceError that
+     silently kills the rest of main.js, including the live-update handlers. -->
+<script src="{{ url_for('static', filename='js/vendor/socket.io.min.js') }}"></script>
+<script src="{{ url_for('static', filename='js/vendor/chart.umd.min.js') }}"></script>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">UAVPayload<span class="taq">TAQ</span> &mdash; GCS</div>
+  <nav class="navmenu">
+    <button class="nav-btn active" data-tab="dashboard">Dashboard</button>
+    <button class="nav-btn" data-tab="airquality">Air Quality</button>
+    <button class="nav-btn" data-tab="targets">Targets &amp; Live Feed</button>
+    <button class="nav-btn" data-tab="logs">Logs</button>
+    <button class="nav-btn" data-tab="payload">Payload Controls</button>
+  </nav>
+  <div class="conn-indicator" id="connIndicator">connecting&hellip;</div>
+</header>
+
+<main>
+
+  <!-- ============ DASHBOARD ============ -->
+  <section id="tab-dashboard" class="tab active">
+    <div class="grid-dashboard">
+
+      <div class="card gauges">
+        <h2>Real-Time Flight Information</h2>
+        <div class="gauge-row">
+          <div class="gauge"><div class="gauge-label">Temperature</div><div class="gauge-value" id="g-temp">&mdash;</div><div class="gauge-unit">&deg;C</div></div>
+          <div class="gauge"><div class="gauge-label">Pressure</div><div class="gauge-value" id="g-pressure">&mdash;</div><div class="gauge-unit">hPa</div></div>
+          <div class="gauge"><div class="gauge-label">Humidity</div><div class="gauge-value" id="g-humidity">&mdash;</div><div class="gauge-unit">%</div></div>
+          <div class="gauge"><div class="gauge-label">Light</div><div class="gauge-value" id="g-light">&mdash;</div><div class="gauge-unit">lux</div></div>
+        </div>
+        <div class="gas-section">
+          <h3>Gas Sensors</h3>
+          <div class="gas-grid" id="gasGrid"><span class="muted">No data yet</span></div>
+        </div>
+        <div class="last-update" id="sensorsUpdated">last update: &mdash;</div>
+      </div>
+
+      <div class="card video-card">
+        <h2>Live Imagery</h2>
+        <div class="video-frame">
+          <img id="liveFrame" alt="Live camera feed" src="">
+          <div class="video-placeholder" id="videoPlaceholder">waiting for frame&hellip;</div>
+        </div>
+        <div class="last-update" id="frameUpdated">last frame: &mdash;</div>
+      </div>
+
+      <div class="card targets-summary">
+        <h2>Identified Targets</h2>
+        <table class="targets-table">
+          <thead><tr><th>Target</th><th>Reading</th><th>Time</th></tr></thead>
+          <tbody>
+            <tr><td>Valve</td><td id="t-valve">&mdash;</td><td id="t-valve-time">&mdash;</td></tr>
+            <tr><td>Pressure Gauge</td><td id="t-gauge">&mdash;</td><td id="t-gauge-time">&mdash;</td></tr>
+            <tr><td>ArUCO Marker</td><td id="t-aruco">&mdash;</td><td id="t-aruco-time">&mdash;</td></tr>
+          </tbody>
+        </table>
+        <label class="voice-toggle"><input type="checkbox" id="voiceToggle" checked> Vocalise new detections</label>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- ============ AIR QUALITY ============ -->
+  <section id="tab-airquality" class="tab">
+    <div class="card">
+      <h2>Air Quality &mdash; Live History</h2>
+      <canvas id="chartEnv" height="90"></canvas>
+    </div>
+    <div class="card">
+      <h2>Gas Concentrations</h2>
+      <canvas id="chartGas" height="90"></canvas>
+    </div>
+  </section>
+
+  <!-- ============ TARGETS / LIVE FEED ============ -->
+  <section id="tab-targets" class="tab">
+    <div class="grid-targets">
+      <div class="card video-card large">
+        <h2>Live Detection Overlay</h2>
+        <div class="video-frame">
+          <img id="liveFrame2" alt="Live camera feed" src="">
+        </div>
+      </div>
+      <div class="card">
+        <h2>Valve</h2>
+        <p class="big-reading" id="d-valve-state">&mdash;</p>
+        <p class="muted" id="d-valve-conf">confidence: &mdash;</p>
+      </div>
+      <div class="card">
+        <h2>Air Pressure Gauge</h2>
+        <p class="big-reading" id="d-gauge-value">&mdash;</p>
+        <p class="muted" id="d-gauge-unit">unit: &mdash;</p>
+      </div>
+      <div class="card">
+        <h2>ArUCO Marker</h2>
+        <p class="big-reading" id="d-aruco-id">&mdash;</p>
+        <p class="muted" id="d-aruco-xyz">x: &mdash;, y: &mdash;, z: &mdash;</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ LOGS ============ -->
+  <section id="tab-logs" class="tab">
+    <div class="card">
+      <h2>Logged Data</h2>
+      <form id="logForm" class="log-form">
+        <label>From <input type="datetime-local" id="logStart"></label>
+        <label>To <input type="datetime-local" id="logEnd"></label>
+        <label>Type
+          <select id="logType">
+            <option value="sensors">Sensor readings</option>
+            <option value="detections">Target detections</option>
+            <option value="system">System operation log</option>
+          </select>
+        </label>
+        <button type="submit">Query</button>
+      </form>
+      <div class="log-results">
+        <table id="logTable"><thead></thead><tbody></tbody></table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ PAYLOAD CONTROLS ============ -->
+  <section id="tab-payload" class="tab">
+    <div class="card">
+      <h2>LCD Display Remote Select</h2>
+      <p class="muted">Selects what the payload's onboard Enviro LCD is showing (REQ-U-11..13 / HLO-M-5).</p>
+      <div class="lcd-buttons">
+        <button class="lcd-btn" data-mode="ip_address">IP Address</button>
+        <button class="lcd-btn" data-mode="target_detection">Live Target Detection</button>
+        <button class="lcd-btn" data-mode="temperature">Temperature</button>
+      </div>
+      <p>Current mode: <strong id="lcdCurrentMode">&mdash;</strong></p>
+    </div>
+    <div class="card">
+      <h2>System Status</h2>
+      <p>Logged operation time: <strong id="uptimeSeconds">&mdash;</strong> / 600s required (REQ-M-15)</p>
+    </div>
+  </section>
+
+</main>
+
+<script src="{{ url_for('static', filename='js/main.js') }}"></script>
+</body>
+</html>

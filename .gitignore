@@ -228,3 +228,6 @@ __marimo__/
 # OS
 .DS_Store
 Thumbs.db
+
+# Payload runtime logs (IPS detections/targets, web SQLite DB)
+logs/

@@ -1,0 +1,28 @@
+# deploy/payload.service
+#
+# systemd unit that runs the WHOLE payload (IPS + AQS + dashboard) via main.py.
+# Replaces the old standalone Gunicorn unit: the dashboard now lives in the same process as
+# the subsystems because they share data through in-memory shared.state, which a separate
+# Gunicorn process could not see. NGINX (deploy/nginx_gcs.conf) still fronts it on port 80.
+#
+# Paths below assume user "admin" and the repo cloned to /home/admin/EGH455-UAV-Payload-Project
+# with a venv at ./venv. Change them here AND in nginx_gcs.conf if that ever differs.
+#
+#   sudo cp web/deploy/payload.service /etc/systemd/system/payload.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl start payload          # on demand (add `enable` to start on boot)
+#   journalctl -u payload -f              # logs
+
+[Unit]
+Description=EGH455 UAV payload (IPS + AQS + web dashboard)
+After=network.target
+
+[Service]
+User=admin
+WorkingDirectory=/home/admin/EGH455-UAV-Payload-Project
+ExecStart=/home/admin/EGH455-UAV-Payload-Project/venv/bin/python main.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

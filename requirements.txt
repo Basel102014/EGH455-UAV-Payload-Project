@@ -3,3 +3,8 @@ enviroplus
 depthai==3.9.0
 numpy
 opencv-python-headless
+# WVIS (web dashboard)
+flask==3.0.3
+flask-socketio==5.3.6
+python-socketio==5.11.2
+simple-websocket==1.0.0
