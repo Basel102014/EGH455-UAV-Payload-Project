@@ -127,7 +127,7 @@ def _detections(raw, shape):
     """The best gauge box from the IPS detections, as a Detection with a
     normalised box. Empty if there isn't one or it's too small to read."""
     h, w = shape[:2]
-    gauges = [d for d in raw or () if d.get("label") == "gauge"]
+    gauges = [d for d in raw or () if str(d.get("label", "")).lower() == "gauge"]   # IPS sends "Gauge"
     if not gauges:
         return []
     d = max(gauges, key=lambda d: d.get("confidence", 0.0))
