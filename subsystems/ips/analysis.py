@@ -16,13 +16,13 @@ The actual work is in subsystems/ips/gauge_aruco/ (copied from TAIP_Code/taip). 
     "markers"    every confirmed marker, [{"id", "x", "y", "z"}]
     "events"     aruco detected / position / lost and gauge messages from this frame,
                  for the WVIS log (HLO-M-3 wants x, y, z logged with timestamps)
+    "ms"         processing time for this frame
 
 Valves are left to ips/tracker.py, so only the gauge box is used from the detections.
 
 Drill: "gauge" is the median of the last 9 readings, so one misread can't move it.
 drill_ok is stricter (5 filtered values under 2 bar in a row, then latched), so
 the drill check is safer as taip.latest()["analysis"]["drill_ok"] and landed.
-    "ms"         processing time for this frame
 """
 
 import time
@@ -50,6 +50,8 @@ _gauge = None                  # last filtered value, kept for the frames that s
 # the reader fails below ~35 px dial radius (tested on the Canvas video), and a
 # failed read takes ~120 ms. so smaller gauge boxes are ignored
 MIN_GAUGE_BOX_PX = 90
+# boxes flatter than this aren't a dial (the reader gives up below 0.45 anyway)
+MIN_GAUGE_SQUARE = 0.5
 
 
 def setup(camera_info):
@@ -124,19 +126,31 @@ def _intrinsics(camera_info):
 
 
 def _detections(raw, shape):
-    """The best gauge box from the IPS detections, as a Detection with a
-    normalised box. Empty if there isn't one or it's too small to read."""
+    """The squarest gauge box from the IPS detections, as a Detection with a
+    normalised box. Empty if there isn't one big enough to read.
+
+    The dial is round so its box is about square. The model also puts tall
+    'Gauge' boxes on faces and on the stem/regulator body, and going by
+    confidence alone picked those."""
     h, w = shape[:2]
-    gauges = [d for d in raw or () if str(d.get("label", "")).lower() == "gauge"]   # IPS sends "Gauge"
-    if not gauges:
+    boxes = []
+    for d in raw or ():
+        if str(d.get("label", "")).lower() != "gauge":      # IPS sends "Gauge"
+            continue
+        x0, y0, x1, y1 = (float(v) for v in d["bbox"])
+        if max(x0, y0, x1, y1) <= 1.5:                      # normalised, the checks want pixels
+            x0, x1, y0, y1 = x0 * w, x1 * w, y0 * h, y1 * h
+        bw, bh = x1 - x0, y1 - y0
+        if min(bw, bh) < MIN_GAUGE_BOX_PX:
+            continue
+        square = min(bw, bh) / max(bw, bh)
+        if square < MIN_GAUGE_SQUARE:
+            continue
+        boxes.append((square, float(d.get("confidence", 0.0)), (x0 / w, y0 / h, x1 / w, y1 / h)))
+    if not boxes:
         return []
-    d = max(gauges, key=lambda d: d.get("confidence", 0.0))
-    x0, y0, x1, y1 = (float(v) for v in d["bbox"])
-    if max(x0, y0, x1, y1) <= 1.5:         # normalised, the size check wants pixels
-        x0, x1, y0, y1 = x0 * w, x1 * w, y0 * h, y1 * h
-    if min(x1 - x0, y1 - y0) < MIN_GAUGE_BOX_PX:
-        return []
-    return [Detection("gauge", float(d.get("confidence", 0.0)), (x0 / w, y0 / h, x1 / w, y1 / h))]
+    square, conf, bbox = max(boxes, key=lambda b: (round(b[0], 1), b[1]))   # squarest, then most confident
+    return [Detection("gauge", conf, bbox)]
 
 
 def _marker(c):
