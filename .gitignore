@@ -2,6 +2,9 @@
 project-env/
 .venv/
 
+# Logs
+logs/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

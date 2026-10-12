@@ -2,6 +2,7 @@ enviroplus
 # IPS (TAIP)
 depthai==3.9.0
 numpy
+pillow
 opencv-python-headless
 # WVIS (web dashboard)
 flask==3.0.3
