@@ -4,8 +4,8 @@ The Air Quality Subsystem (AQS) monitors environmental conditions using the
 Pimoroni Enviro+ sensor board and provides a local status display on the
 160x80 LCD.
 
-The subsystem runs in its own background thread and communicates with other
-payload subsystems through `shared.state`.
+The subsystem runs separate sensor and display threads and communicates
+with other payload subsystems through `shared.state`.
 
 ## Hardware
 
@@ -62,7 +62,9 @@ The subsystem is started and stopped from `main.py`:
 
     aqs.stop()
 
-The AQS thread performs the following operations once per update cycle:
+The sensor thread reads the sensors and publishes shared state. The display
+thread consumes that state, handles page requests and proximity gestures,
+and refreshes the LCD. Together they perform:
 
 1. Read all environmental sensors.
 2. Read the Raspberry Pi CPU temperature.
@@ -73,10 +75,22 @@ The AQS thread performs the following operations once per update cycle:
 7. Update the LCD.
 8. Wait until the next update cycle.
 
-The current update interval is 1 second.
+The sensor loop waits 0.5 seconds between successful reads; the display loop
+waits 0.1 seconds between successful updates. Actual cycle times also include
+sensor access and rendering. Failed reads or display updates retry after
+1 second without terminating the worker thread. Repeated identical errors
+are logged once until the error changes or the worker recovers.
 
-A 1 second interval provides sensor data at four times the required 4 second
-availability while avoiding unnecessary sensor polling and processor usage.
+`stop()` requests both workers to finish, then releases the gas hardware and
+clears the LCD. It also works before `start()` and can be called repeatedly.
+If a driver is still blocking after the join timeout, it returns `False`
+without cleaning up hardware that is still in use; retry `stop()` after the
+driver returns. Cleanup failures are logged, and both gas and LCD cleanup
+are attempted. Partial AQS initialisation also releases acquired gas hardware.
+
+`main.py` registers cleanup as subsystems initialise and start. An AQS start
+failure stops an already-started IPS, and one stop exception does not prevent
+the other registered cleanup from running.
 
 ## LCD
 
@@ -122,6 +136,32 @@ The latest readings are available using:
 
 The returned dictionary contains the latest sensor measurements and a Unix
 timestamp indicating when the measurements were taken.
+
+### Sensor Recovery And Freshness
+
+Published readings also contain:
+
+| Field | Meaning |
+| --- | --- |
+| `sensor_status` | `running` after a successful read, or `error` after a failed read |
+| `sensor_error` | Error description, or `None` after recovery |
+| `sensor_last_attempt_timestamp` | Unix time of the latest successful or failed read attempt |
+| `timestamp` | Unix time of the last successful sensor sample; unchanged on failure |
+
+On a failed read, the last successful resistance/environmental values are
+retained for reference, but the sensor status is `error`. The gas estimate
+status becomes `sensor error`; each channel's `estimated_ppm` becomes `None`
+and its status becomes `sensor error`. R0 is retained, and normal estimates
+resume after a successful read. Failed reads do not restart calibration.
+
+Before any successful read, error reports have no measurement `timestamp`
+or numeric sensor readings. Consumers should display the error rather than
+treating retained values as current. Check `sensor_status` and the age of
+`timestamp`; do not use `sensor_last_attempt_timestamp` as measurement freshness.
+
+The LCD ignores failed readings and readings older than 4 seconds for
+proximity gestures. Stale/failed temperature values show as `--` on the
+camera page. Explicit web page requests remain available during sensor errors.
 
 ### Gas-Equivalent Estimates
 
@@ -194,6 +234,7 @@ camera-unavailable image instead of terminating the AQS.
     ├── sensors/
     │   ├── bme280_sensor.py
     │   ├── ltr559_sensor.py
+    │   ├── gas_estimates.py
     │   └── mics6814_sensor.py
     ├── display/
     │   └── lcd.py
@@ -203,11 +244,13 @@ camera-unavailable image instead of terminating the AQS.
         ├── test_bme280.py
         ├── test_lcd.py
         ├── test_ltr559.py
+        ├── test_gas_estimates.py
+        ├── test_recovery.py
         └── test_mics6814.py
 
 ## Testing
 
-The AQS includes standalone diagnostic scripts in the project `tests/`
+The AQS includes standalone diagnostic scripts in `subsystems/aqs/tests/`
 directory. These can be run individually to verify specific hardware
 components or the complete subsystem.
 
@@ -218,19 +261,24 @@ Available tests:
 - `test_ltr559.py` - Tests LTR-559 light and proximity readings.
 - `test_mics6814.py` - Tests MiCS-6814 gas sensor readings.
 - `test_gas_estimates.py` - Hardware-free gas estimation and sensor wrapper checks.
+- `test_recovery.py` - Hardware-free sensor/display recovery and startup/shutdown checks.
 - `test_lcd.py` - Tests the Enviro+ LCD independently.
 
 Run tests from the repository root, for example:
 
-    python -m tests.test_bme280
-    python -m tests.test_ltr559
-    python -m tests.test_mics6814
-    python -m tests.test_lcd
-    python -m tests.test_aqs
+    python -m subsystems.aqs.tests.test_bme280
+    python -m subsystems.aqs.tests.test_ltr559
+    python -m subsystems.aqs.tests.test_mics6814
+    python -m subsystems.aqs.tests.test_lcd
+    python -m subsystems.aqs.tests.test_aqs
 
 Run the gas estimation checks without Raspberry Pi hardware:
 
     python subsystems/aqs/tests/test_gas_estimates.py
+
+Run the AQS recovery and main lifecycle checks without hardware:
+
+    python subsystems/aqs/tests/test_recovery.py
 
 Run the gas hardware diagnostic on the Pi:
 

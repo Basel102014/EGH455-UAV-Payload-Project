@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 # Load the pure estimator without the AQS package's eager hardware imports.
 SENSORS = Path(__file__).resolve().parents[1] / "sensors"
@@ -131,6 +131,47 @@ class GasEstimateTests(unittest.TestCase):
         self.assertEqual(readings["reducing_ohms"], 120000.25)
         self.assertEqual(readings["nh3_ohms"], 60000.75)
         self.assertEqual(readings["gas_estimates"]["status"], "warming up")
+
+
+class GasLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.gas = SimpleNamespace(
+            setup=Mock(), available=Mock(return_value=True), cleanup=Mock()
+        )
+        enviroplus = ModuleType("enviroplus")
+        enviroplus.gas = self.gas
+        with patch.dict(sys.modules, {
+            "enviroplus": enviroplus,
+            "subsystems.aqs.sensors.gas_estimates": gas_estimates,
+        }):
+            spec = importlib.util.spec_from_file_location(
+                "sensor_lifecycle_under_test", SENSORS / "mics6814_sensor.py"
+            )
+            self.module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(self.module)
+
+    def test_unavailable_sensor_cleans_up_after_setup(self):
+        self.gas.available.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "not connected"):
+            self.module.MiCS6814Sensor()
+        self.gas.cleanup.assert_called_once()
+
+    def test_interrupted_setup_preserves_error_and_attempts_cleanup(self):
+        self.gas.setup.side_effect = KeyboardInterrupt
+        self.gas.cleanup.side_effect = OSError("cleanup failed")
+        with patch("builtins.print"):
+            with self.assertRaises(KeyboardInterrupt):
+                self.module.MiCS6814Sensor()
+        self.gas.cleanup.assert_called_once()
+
+    def test_close_retries_failure_and_is_idempotent_after_success(self):
+        sensor = self.module.MiCS6814Sensor()
+        self.gas.cleanup.side_effect = [OSError("cleanup failed"), None]
+        with self.assertRaises(OSError):
+            sensor.close()
+        sensor.close()
+        sensor.close()
+        self.assertEqual(self.gas.cleanup.call_count, 2)
 
 
 if __name__ == "__main__":

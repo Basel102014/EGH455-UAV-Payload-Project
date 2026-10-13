@@ -1,3 +1,4 @@
+import copy
 import socket
 import threading
 import time
@@ -29,12 +30,15 @@ class AirQualitySubsystem:
     PROXIMITY_RELEASE = 500
     UPDATE_INTERVAL_SENSOR_S = 0.5
     UPDATE_INTERVAL_DISPLAY_S = 0.1
+    RETRY_INTERVAL_S = 1.0
+    SENSOR_STALE_AFTER_S = 4.0
 
     def __init__(self):
-        self.bme280 = BME280Sensor()
-        self.ltr559 = LTR559Sensor()
-        self.mics6814 = MiCS6814Sensor()
-        self.lcd = LCDDisplay()
+        self.mics6814 = None
+        self.lcd = None
+        self._gas_closed = False
+        self._lcd_cleared = False
+        self._last_sensor_data = {}
 
         self._proximity_active = False
         self.current_page = self.PAGE_IP
@@ -52,6 +56,15 @@ class AirQualitySubsystem:
             daemon=True,
         )
 
+        try:
+            self.bme280 = BME280Sensor()
+            self.ltr559 = LTR559Sensor()
+            self.mics6814 = MiCS6814Sensor()
+            self.lcd = LCDDisplay()
+        except BaseException:
+            self._cleanup_hardware()
+            raise
+
     # ------------------------------------------------------------------
     # Lifecycle
 
@@ -62,18 +75,50 @@ class AirQualitySubsystem:
         print("[AQS] Started background threads.")
 
     def stop(self, timeout=5.0):
-        """Request the AQS threads to stop and wait for them to finish."""
+        """Stop polling before cleaning up hardware; return whether it finished."""
         self._stop.set()
-        self._sensor_thread.join(timeout)
-        self._display_thread.join(timeout)
+        for thread in (self._sensor_thread, self._display_thread):
+            if thread.ident is not None:
+                thread.join(timeout)
+        if any(t.is_alive() for t in (self._sensor_thread, self._display_thread)):
+            print("[AQS] Stop timed out; polling is active and hardware is not cleaned up.")
+            return False
+        cleaned = self._cleanup_hardware()
         print("[AQS] Stopped background threads.")
+        return cleaned
+
+    def _cleanup_hardware(self):
+        """Attempt both cleanups even if one hardware driver fails."""
+        cleaned = True
+        if self.mics6814 is not None and not self._gas_closed:
+            try:
+                self.mics6814.close()
+                self._gas_closed = True
+            except Exception as exc:
+                cleaned = False
+                print(f"[AQS] Gas cleanup failed: {exc!r}")
+        if self.lcd is not None and not self._lcd_cleared:
+            try:
+                self.lcd.clear()
+                self._lcd_cleared = True
+            except Exception as exc:
+                cleaned = False
+                print(f"[AQS] LCD cleanup failed: {exc!r}")
+        return cleaned
 
     def _run_sensor(self):
         """Continuously read sensors and publish state."""
+        previous_error = None
         while not self._stop.is_set():
-            sensor_data = self.read()
-            sensor_data["timestamp"] = time.time()
-            print(
+            try:
+                sensor_data = self.read()
+                sensor_data["timestamp"] = time.time()
+                sensor_data["sensor_status"] = "running"
+                sensor_data["sensor_error"] = None
+                sensor_data["sensor_last_attempt_timestamp"] = (
+                    sensor_data["timestamp"]
+                )
+                print(
                     f"[AQS] Sensor readings: "
                     f"Env: {sensor_data['temperature_c']:.2f} C | "
                     f"H: {sensor_data['humidity_percent']:.2f} % | "
@@ -85,44 +130,92 @@ class AirQualitySubsystem:
                     f"NH3: {sensor_data['nh3_ohms'] / 1000:.2f} kOhm\n"
                     f"[AQS] {format_gas_estimates(sensor_data['gas_estimates'])}"
                 )
-            # publish the latest sensor readings
-            aqs_state.publish(sensor_data)
+                self._last_sensor_data = sensor_data.copy()
+                aqs_state.publish(sensor_data)
+            except Exception as exc:
+                error = repr(exc)
+                if error != previous_error:
+                    print(f"[AQS] Sensor read failed: {error}; retrying.")
+                previous_error = error
+                # Preserve the last successful measurement time on failed reads.
+                sensor_data = copy.deepcopy(self._last_sensor_data)
+                sensor_data.update(
+                    sensor_status="error",
+                    sensor_error=error,
+                    sensor_last_attempt_timestamp=time.time(),
+                )
+                estimates = sensor_data.get("gas_estimates")
+                if estimates is not None:
+                    estimates["status"] = "sensor error"
+                    for channel in estimates["channels"].values():
+                        channel["estimated_ppm"] = None
+                        channel["status"] = "sensor error"
+                aqs_state.publish(sensor_data)
+                self._stop.wait(self.RETRY_INTERVAL_S)
+                continue
+
+            if previous_error is not None:
+                print("[AQS] Sensor reads recovered.")
+                previous_error = None
 
             self._stop.wait(self.UPDATE_INTERVAL_SENSOR_S)
             
     def _run_display(self):
+        previous_error = None
         while not self._stop.is_set():
-            sensor_data = aqs_state.latest()
-            requested_page = aqs_state.consume_page_request()
+            try:
+                sensor_data = aqs_state.latest()
+                fresh = self._sensor_data_is_fresh(sensor_data)
+                requested_page = aqs_state.consume_page_request()
 
-            if requested_page is not None:
-                try:
-                    self.set_page(requested_page)
-                except ValueError as exc:
-                    print(f"[AQS] Ignoring invalid page request: {exc}")
+                if requested_page is not None:
+                    try:
+                        self.set_page(requested_page)
+                    except ValueError as exc:
+                        print(f"[AQS] Ignoring invalid page request: {exc}")
 
-                # If a hand is already over the sensor, mark as active so it cannot immediately override the web request.
-                if (
-                    sensor_data.get("proximity", 0)
-                    >= self.PROXIMITY_TRIGGER
-                ):
-                    self._proximity_active = True
+                    # A fresh active gesture cannot override the web request.
+                    if (
+                        fresh
+                        and sensor_data.get("proximity", 0) >= self.PROXIMITY_TRIGGER
+                    ):
+                        self._proximity_active = True
 
-            else:
-                self.handle_proximity(
-                    sensor_data.get("proximity", 0)
+                elif fresh:
+                    self.handle_proximity(sensor_data.get("proximity", 0))
+
+                camera_image = taip.lcd_image()
+
+                self.update_display(
+                    sensor_data=sensor_data,
+                    camera_image=camera_image,
                 )
+            except Exception as exc:
+                error = repr(exc)
+                if error != previous_error:
+                    print(f"[AQS] Display update failed: {error}; retrying.")
+                previous_error = error
+                self._stop.wait(self.RETRY_INTERVAL_S)
+                continue
 
-            camera_image = taip.lcd_image()
-
-            self.update_display(
-                sensor_data=sensor_data,
-                camera_image=camera_image,
-            )
+            if previous_error is not None:
+                print("[AQS] Display updates recovered.")
+                previous_error = None
             
             self._stop.wait(self.UPDATE_INTERVAL_DISPLAY_S)
 
     # Sensors
+
+    @classmethod
+    def _sensor_data_is_fresh(cls, sensor_data):
+        if not sensor_data or sensor_data.get("sensor_status") == "error":
+            return False
+        timestamp = sensor_data.get("timestamp")
+        # Direct read() callers supply an immediate sample without a timestamp.
+        return (
+            timestamp is None
+            or 0 <= time.time() - timestamp <= cls.SENSOR_STALE_AFTER_S
+        )
 
     def read(self):
         """Return the latest readings from all AQS sensors."""
@@ -196,11 +289,12 @@ class AirQualitySubsystem:
                 sensor_data = self.read()
 
             image = self._prepare_camera_image(camera_image)
+            fresh = self._sensor_data_is_fresh(sensor_data)
 
             self.lcd.show_camera_page(
                 image=image,
-                pi_temperature_c=sensor_data.get("pi_temperature_c"),
-                temperature_c=sensor_data.get("temperature_c"),
+                pi_temperature_c=sensor_data.get("pi_temperature_c") if fresh else None,
+                temperature_c=sensor_data.get("temperature_c") if fresh else None,
             )
 
     def _prepare_camera_image(self, image):
