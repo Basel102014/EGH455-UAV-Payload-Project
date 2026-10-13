@@ -123,6 +123,55 @@ The latest readings are available using:
 The returned dictionary contains the latest sensor measurements and a Unix
 timestamp indicating when the measurements were taken.
 
+### Gas-Equivalent Estimates
+
+The existing `oxidising_ohms`, `reducing_ohms` and `nh3_ohms` values retain
+the Enviro+ ADC-to-resistance calculations. `gas_estimates` adds the warmup
+status, R0 capture progress and a `channels` dictionary keyed by `reducing`,
+`oxidising` and `nh3`. Each channel contains `gas`, `r0_ohms`, `rs_r0`,
+`estimated_ppm`, `status`, `min_ppm` and `max_ppm`.
+
+Startup waits at least 120 seconds after sensor setup, then averages 20 valid
+readings at least 0.5 seconds apart to capture R0 for all three channels.
+Keep the sensor in clean reference air during startup. R0 remains fixed for
+the session; restarting the process repeats warmup and baseline capture.
+Other environmental readings and display updates continue during warmup.
+
+Approximate sensitivity points come from the uploaded SGX Sensortech
+MiCS-6814 datasheet `1143_Datasheet-MiCS-6814-rev-8.pdf`, page 1, revision 8.
+The curves specify continuous power, 25 C and 50% RH. Interior points were
+traced from the PDF vector curves; the CO endpoint at 1000 ppm / 0.01 was
+read visually. The points are recorded in `sensors/gas_estimates.py`:
+
+| Channel | Representative gas | Approximate (ppm, Rs/R0) samples |
+| --- | --- | --- |
+| RED | CO | (1, 3.71706), (10, 0.54107), (100, 0.07804), (1000, 0.01) |
+| OX | NO2 | (0.05, 0.31592), (0.1, 0.63658), (1, 6.50252), (5, 32.74825) |
+| NH3 | Ammonia | (1, 0.77077), (10, 0.22505), (100, 0.06550) |
+
+The code fits `log10(Rs/R0) = m * log10(ppm) + b` by linear regression,
+then computes `ppm = 10 ** ((log10(Rs/R0) - b) / m)`. No invented curve
+coefficients or environmental corrections are used.
+
+Only the sampled intervals are used: CO 1-1000 ppm, NO2 0.05-5 ppm and
+NH3 1-100 ppm. These are fitted intervals, not the sensor's full detection
+ranges. Out-of-range readings return `estimated_ppm: None` with an explicit
+below/above-range status. Warmup, R0 capture and invalid resistance also
+produce no numeric ppm. Missing values never imply zero concentration.
+
+The AQS console and hardware diagnostics show explicitly estimated gas
+equivalents and Rs/R0 alongside resistance. The LCD retains its IP and
+camera pages. The estimates are also available through shared state:
+
+    data = aqs.latest()
+    co = data.get("gas_estimates", {}).get("channels", {}).get("reducing", {})
+    estimated_ppm = co.get("estimated_ppm")
+
+These are approximate gas equivalents: each channel also responds to other
+gases, and startup ambient air is a field reference rather than the
+datasheet's controlled synthetic-air baseline. Rs/R0 = 1 does not force a
+zero-ppm result from these fits. Hardware validation remains necessary.
+
 ## IPS Integration
 
 The IPS publishes a 160x80 RGB image for the AQS LCD.
@@ -168,6 +217,7 @@ Available tests:
 - `test_bme280.py` - Tests BME280 temperature, humidity and pressure readings.
 - `test_ltr559.py` - Tests LTR-559 light and proximity readings.
 - `test_mics6814.py` - Tests MiCS-6814 gas sensor readings.
+- `test_gas_estimates.py` - Hardware-free gas estimation and sensor wrapper checks.
 - `test_lcd.py` - Tests the Enviro+ LCD independently.
 
 Run tests from the repository root, for example:
@@ -177,6 +227,17 @@ Run tests from the repository root, for example:
     python -m tests.test_mics6814
     python -m tests.test_lcd
     python -m tests.test_aqs
+
+Run the gas estimation checks without Raspberry Pi hardware:
+
+    python subsystems/aqs/tests/test_gas_estimates.py
+
+Run the gas hardware diagnostic on the Pi:
+
+    python -m subsystems.aqs.tests.test_mics6814
+
+The gas diagnostic runs for 150 readings at a one-second interval to cover
+the two-minute warmup, baseline capture and subsequent estimates.
 
 ### Full AQS Diagnostic
 

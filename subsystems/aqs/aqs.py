@@ -12,6 +12,7 @@ from shared.state import taip
 from subsystems.aqs.sensors.bme280_sensor import BME280Sensor
 from subsystems.aqs.sensors.ltr559_sensor import LTR559Sensor
 from subsystems.aqs.sensors.mics6814_sensor import MiCS6814Sensor
+from subsystems.aqs.sensors.gas_estimates import format_gas_estimates
 from subsystems.aqs.display.lcd import LCDDisplay
 
 
@@ -81,7 +82,8 @@ class AirQualitySubsystem:
                     f"Proximity: {sensor_data['proximity']}\n"
                     f"[AQS] OX: {sensor_data['oxidising_ohms'] / 1000:.2f} kOhm | "
                     f"RED: {sensor_data['reducing_ohms'] / 1000:.2f} kOhm | "
-                    f"NH3: {sensor_data['nh3_ohms'] / 1000:.2f} kOhm"
+                    f"NH3: {sensor_data['nh3_ohms'] / 1000:.2f} kOhm\n"
+                    f"[AQS] {format_gas_estimates(sensor_data['gas_estimates'])}"
                 )
             # publish the latest sensor readings
             aqs_state.publish(sensor_data)
