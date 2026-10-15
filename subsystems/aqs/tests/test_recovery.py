@@ -1,4 +1,3 @@
-"""Hardware-free checks for AQS recovery and the main.py lifecycle."""
 import copy
 import importlib.util
 from pathlib import Path

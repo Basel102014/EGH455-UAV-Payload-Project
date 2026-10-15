@@ -246,6 +246,7 @@ camera-unavailable image instead of terminating the AQS.
         ├── test_ltr559.py
         ├── test_gas_estimates.py
         ├── test_recovery.py
+        ├── test_recovery_integration.py
         └── test_mics6814.py
 
 ## Testing
@@ -262,6 +263,7 @@ Available tests:
 - `test_mics6814.py` - Tests MiCS-6814 gas sensor readings.
 - `test_gas_estimates.py` - Hardware-free gas estimation and sensor wrapper checks.
 - `test_recovery.py` - Hardware-free sensor/display recovery and startup/shutdown checks.
+- `test_recovery_integration.py` - Pi hardware diagnostic for recovery with real AQS worker threads.
 - `test_lcd.py` - Tests the Enviro+ LCD independently.
 
 Run tests from the repository root, for example:
@@ -286,6 +288,45 @@ Run the gas hardware diagnostic on the Pi:
 
 The gas diagnostic runs for 150 readings at a one-second interval to cover
 the two-minute warmup, baseline capture and subsequent estimates.
+
+### Recovery Integration Diagnostic
+
+Run this on the Raspberry Pi with Enviro+ attached, from the repository root:
+
+    python -m subsystems.aqs.tests.test_recovery_integration
+
+Run it alone with `main.py` and other hardware diagnostics stopped. Keep the
+sensor in clean reference air during startup and keep your hand away from
+the proximity sensor. No OAK-D camera or web server is required.
+
+The diagnostic normally takes about 2-3 minutes. It uses the real sensor and
+LCD drivers, AQS background threads, shared-state publication and shutdown.
+It waits for the normal two-minute warmup and R0 capture before injecting
+temporary sensor-read and display-update exceptions in software. There is
+no need to unplug hardware or change the gas calculation constants.
+
+Checks cover:
+
+- Initial sensor publication and successful LCD updates.
+- Warmup and capture of positive R0 values for all three channels.
+- Sensor failures publishing an error, retaining the last measurement time
+  and R0, clearing numeric ppm, and retrying while the LCD keeps updating.
+- A shared-state LCD page request during the sensor failure.
+- Real sensor reads resuming after fault injection ends, without recalibration.
+- Display failures retrying while sensor readings keep updating.
+- Successful real LCD updates resuming after the display fault ends.
+- Both workers stopping, gas cleanup and LCD clear completing, and a second
+  `stop()` remaining successful.
+
+Each completed check prints `PASS`. A successful run ends with
+`ALL RECOVERY INTEGRATION CHECKS PASSED`. A failed check or timeout exits
+with an error; `Ctrl+C` interrupts the test and attempts cleanup. Injected
+faults are always disabled before shutdown. The test also attempts cleanup
+if a check fails.
+
+This exercises software recovery around real hardware calls. It does not
+simulate an electrically disconnected bus or a permanently blocked driver,
+validate physical gas concentrations, or test IPS/main.py startup.
 
 ### Full AQS Diagnostic
 
