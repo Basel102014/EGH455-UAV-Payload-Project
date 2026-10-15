@@ -259,6 +259,25 @@ class MainLifecycleTests(unittest.TestCase):
         self.aqs.stop.assert_called_once()
         self.ips.stop.assert_called_once()
 
+    def test_startup_and_cleanup_order(self):
+        calls = Mock()
+        calls.attach_mock(self.ips.start, "ips_start")
+        calls.attach_mock(self.aqs.start, "aqs_start")
+        calls.attach_mock(self.web_start, "web_start")
+        calls.attach_mock(self.ips.stop, "ips_stop")
+        calls.attach_mock(self.aqs.stop, "aqs_stop")
+        with patch.object(self.module.time, "sleep", side_effect=KeyboardInterrupt):
+            self.module.main()
+        self.assertEqual([c[0] for c in calls.mock_calls],
+                         ["ips_start", "aqs_start", "web_start", "ips_stop", "aqs_stop"])
+
+    def test_mock_camera_argument_is_forwarded(self):
+        with patch.object(sys, "argv", ["main.py", "--mock", "test-image.png"]):
+            with patch.object(self.module.time, "sleep", side_effect=KeyboardInterrupt):
+                self.module.main()
+        self.assertTrue(self.module.TAIP.mock)
+        self.assertEqual(self.module.TAIP.mock_image, "test-image.png")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -247,6 +247,11 @@ camera-unavailable image instead of terminating the AQS.
         ├── test_gas_estimates.py
         ├── test_recovery.py
         ├── test_recovery_integration.py
+        ├── hardware_free_support.py
+        ├── run_hardware_free.py
+        ├── test_simulation.py
+        ├── test_display_rendering.py
+        ├── test_shared_state.py
         └── test_mics6814.py
 
 ## Testing
@@ -265,6 +270,49 @@ Available tests:
 - `test_recovery.py` - Hardware-free sensor/display recovery and startup/shutdown checks.
 - `test_recovery_integration.py` - Pi hardware diagnostic for recovery with real AQS worker threads.
 - `test_lcd.py` - Tests the Enviro+ LCD independently.
+- `test_simulation.py` - Hardware-free AQS worker threads, real gas estimator and LCD rendering with fake devices.
+- `test_display_rendering.py` - Hardware-free LCD layout, image conversion and stale-data rendering checks.
+- `test_shared_state.py` - AQS shared-state copying, concurrent readers/writer and LCD page requests.
+
+### All Hardware-Free Tests
+
+From the repository root, run:
+
+    python -B subsystems/aqs/tests/run_hardware_free.py
+
+This runner explicitly selects the hardware-free suites. Do not use unrestricted
+test discovery in this directory: the other diagnostic scripts import real Pi
+drivers. Desktop testing needs NumPy and Pillow (10.1 or newer for the portable
+test font), but does not need Enviro+, ST7735, the Roboto font package, camera
+drivers, Flask or servo drivers. Missing dependencies fail the run rather than
+silently skipping checks.
+
+To also save LCD preview images:
+
+    python -B subsystems/aqs/tests/run_hardware_free.py --render-dir logs/aqs-test-previews
+
+The previews cover the IP/disconnected pages, landscape/portrait camera images,
+missing/invalid camera input and unavailable temperatures. They use Pillow's
+portable font rather than the Pi's Roboto font, so exact glyph spacing still
+needs checking on the device. Preview files are in the ignored `logs/` directory.
+
+The threaded simulation runs the real AQS workers, MiCS sensor wrapper, gas
+estimator and Pillow LCD drawing. Only hardware calls, CPU-temperature/network
+lookups and the estimator clock are replaced. The clock is advanced through the
+normal 120-second warmup and all 20 baseline samples; production timing and
+curve coefficients are not shortened or replaced. Worker polling/retry delays
+are accelerated in the isolated test instance.
+
+Coverage includes known gas-equivalent values, preservation of resistance/R0,
+calibration interrupted by read failures, ten repeated sensor/LCD failure and
+recovery cycles, page selection during a held proximity gesture, interruptible
+shutdown and deferred cleanup while a fake driver is blocked. Separate tests
+exercise concurrent shared-state access, output-copy isolation, fitted-range
+endpoints and nearby out-of-range values, and `main.py` startup/cleanup order.
+
+These are short simulations, not a long-duration soak or a measurement of real
+scheduling, physical gas accuracy, bus recovery or mechanical/display orientation.
+All original Pi diagnostics remain available and still need to be run on hardware.
 
 Run tests from the repository root, for example:
 

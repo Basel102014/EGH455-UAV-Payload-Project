@@ -55,12 +55,21 @@ def estimate_channel(channel, resistance, baseline):
     result["rs_r0"] = ratio if math.isfinite(ratio) else None
     slope, intercept = CURVE_FITS[channel]
     log_ppm = (log_ratio - intercept) / slope
-    if log_ppm < math.log10(result["min_ppm"]):
+    log_min = math.log10(result["min_ppm"])
+    log_max = math.log10(result["max_ppm"])
+    # Roundoff in the inverse fit must not exclude the fitted endpoints.
+    if math.isclose(log_ppm, log_min, rel_tol=0.0, abs_tol=1e-12):
+        log_ppm = log_min
+    elif math.isclose(log_ppm, log_max, rel_tol=0.0, abs_tol=1e-12):
+        log_ppm = log_max
+    if log_ppm < log_min:
         result["status"] = "below fitted range"
-    elif log_ppm > math.log10(result["max_ppm"]):
+    elif log_ppm > log_max:
         result["status"] = "above fitted range"
     else:
-        result["estimated_ppm"] = 10 ** log_ppm
+        result["estimated_ppm"] = min(
+            result["max_ppm"], max(result["min_ppm"], 10 ** log_ppm)
+        )
         result["status"] = "estimated"
     return result
 

@@ -132,6 +132,63 @@ class GasEstimateTests(unittest.TestCase):
         self.assertEqual(readings["nh3_ohms"], 60000.75)
         self.assertEqual(readings["gas_estimates"]["status"], "warming up")
 
+    def test_invalid_channel_during_baseline_preserves_previous_samples(self):
+        self.now = 120
+        self.estimator.update(self.resistances)
+        self.now += 0.5
+        invalid = {**self.resistances, "nh3_ohms": None}
+        result = self.estimator.update(invalid)
+        self.assertEqual(result["status"], "waiting for valid R0 readings")
+        self.assertEqual(result["baseline_samples"], 1)
+        for _ in range(19):
+            self.now += 0.5
+            result = self.estimator.update(self.resistances)
+        self.assertEqual(result["status"], "ready")
+        for channel, value in self.estimator.r0.items():
+            self.assertEqual(value, self.resistances[f"{channel}_ohms"])
+
+    def test_one_invalid_channel_after_calibration_does_not_invalidate_others(self):
+        self.calibrate()
+        baseline = self.estimator.r0.copy()
+        result = self.estimator.update({**self.resistances, "oxidising_ohms": None})
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["channels"]["oxidising"]["status"], "invalid resistance")
+        self.assertIsNone(result["channels"]["oxidising"]["estimated_ppm"])
+        self.assertEqual(result["channels"]["reducing"]["status"], "estimated")
+        self.assertEqual(self.estimator.r0, baseline)
+
+    def test_output_mutation_cannot_change_calibration(self):
+        result = self.calibrate()
+        baseline = self.estimator.r0.copy()
+        result["channels"]["reducing"]["r0_ohms"] = 1
+        result["channels"].clear()
+        self.assertEqual(self.estimator.r0, baseline)
+        self.assertEqual(len(self.estimator.update(self.resistances)["channels"]), 3)
+
+    def test_fitted_range_boundaries_and_nearby_values(self):
+        for channel, (_, points) in CURVE_POINTS.items():
+            slope, intercept = CURVE_FITS[channel]
+            for endpoint, outside in ((points[0][0], "below fitted range"),
+                                      (points[-1][0], "above fitted range")):
+                for baseline in (1, 8000, 10000, 60000, 120000):
+                    for factor in (0.999999, 1.0, 1.000001):
+                        ppm = endpoint * factor
+                        resistance = baseline * 10 ** (slope * math.log10(ppm) + intercept)
+                        result = estimate_channel(channel, resistance, baseline)
+                        with self.subTest(channel=channel, endpoint=endpoint,
+                                          baseline=baseline, factor=factor):
+                            if factor == 1.0:
+                                self.assertEqual(result["status"], "estimated")
+                                self.assertAlmostEqual(result["estimated_ppm"], endpoint)
+                            elif ppm < points[0][0] or ppm > points[-1][0]:
+                                self.assertEqual(result["status"], outside)
+                                self.assertIsNone(result["estimated_ppm"])
+                            else:
+                                self.assertEqual(result["status"], "estimated")
+                            if result["estimated_ppm"] is not None:
+                                self.assertGreaterEqual(result["estimated_ppm"], result["min_ppm"])
+                                self.assertLessEqual(result["estimated_ppm"], result["max_ppm"])
+
 
 class GasLifecycleTests(unittest.TestCase):
     def setUp(self):
