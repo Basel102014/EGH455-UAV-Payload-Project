@@ -12,6 +12,7 @@ import time
 from shared.config import TAIP
 from subsystems.ips import IPS
 from subsystems.aqs import AirQualitySubsystem
+import web
 
 
 def main() -> None:
@@ -39,10 +40,10 @@ def main() -> None:
             ips.start()
             cleanup.callback(ips.stop)
             aqs.start()
+            web.start_server()      # dashboard on http://<pi-ip>:5000 (see web/README.md)
 
             # Other subsystems start here, each in its own thread, e.g.:
             #   drill = Drill(...); drill.start()
-            #   web.start_server(...)
 
             while True:
                 time.sleep(1)
