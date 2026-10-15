@@ -10,9 +10,48 @@ Special keys:
     "gauge"         {"value": float, "units": "bar"} or None. Published to taip.gauge_reading()
                     for the drill subsystem (REQ-F-09: drill when the gauge drops below 2 bar).
     "overlay_text"  list of short strings drawn on the WVIS feed.
+
+The actual work is in subsystems/ips/gauge_aruco/ (copied from TAIP_Code/taip). Extra keys in the returned dict:
+    "drill_ok"   True once the gauge is confirmed under 2 bar (latched until reset_gauge())
+    "markers"    every confirmed marker, [{"id", "x", "y", "z"}]
+    "events"     aruco detected / position / lost and gauge messages from this frame,
+                 for the WVIS log (HLO-M-3 wants x, y, z logged with timestamps)
+    "ms"         processing time for this frame
+
+Valves are left to ips/tracker.py, so only the gauge box is used from the detections.
+
+Drill: "gauge" is the median of the last 9 readings, so one misread can't move it.
+drill_ok is stricter (5 filtered values under 2 bar in a row, then latched), so
+the drill check is safer as taip.latest()["analysis"]["drill_ok"] and landed.
 """
 
+import time
+
+import numpy as np
+
+try:
+    from .gauge_aruco.calib import Intrinsics
+    from .gauge_aruco.detections import Detection
+    from .gauge_aruco.processor import TaipProcessor
+except ImportError:            # analysis.py run on its own, not as part of a package
+    from gauge_aruco.calib import Intrinsics
+    from gauge_aruco.detections import Detection
+    from gauge_aruco.processor import TaipProcessor
+
 CAMERA = None
+PROC = None
+
+# the gauge read is the slow part (~40 ms on a laptop), so only read it this
+# often. the median filter needs 5 readings in 3 s so 0.2 s is plenty
+GAUGE_EVERY_S = 0.2
+_last_gauge = float("-inf")
+_gauge = None                  # last filtered value, kept for the frames that skip the read
+
+# the reader fails below ~35 px dial radius (tested on the Canvas video), and a
+# failed read takes ~120 ms. so smaller gauge boxes are ignored
+MIN_GAUGE_BOX_PX = 90
+# boxes flatter than this aren't a dial (the reader gives up below 0.45 anyway)
+MIN_GAUGE_SQUARE = 0.5
 
 
 def setup(camera_info):
@@ -22,20 +61,99 @@ def setup(camera_info):
         frame_size     (width, height) of that frame
         letterbox_top  height in px of the padding bar above the picture
     """
-    global CAMERA
+    global CAMERA, PROC, _last_gauge, _gauge
     CAMERA = camera_info
+    PROC = TaipProcessor(intrinsics=_intrinsics(camera_info))
+    _last_gauge, _gauge = float("-inf"), None
+
+
+def reset_gauge():
+    """Call when the landing is confirmed, so drill_ok only comes from readings
+    taken on the pad (not a pass by the monitor in flight)."""
+    global _last_gauge, _gauge
+    if PROC is not None:
+        PROC.reset_gauge()
+    _last_gauge, _gauge = float("-inf"), None
 
 
 def process_frame(frame, message):
     """frame: BGR uint8 numpy array (the letterboxed network frame the boxes refer to).
     message: {"timestamp", "frame_seq", "fps", "detections": [{label, confidence, bbox, valve_state}]}
     """
-    gauge = None   # e.g. {"value": 2.4, "units": "bar"} once implemented
-    aruco = None   # e.g. {"id": 7, "x": 0.12, "y": -0.30, "z": 1.85}  (metres, camera frame)
+    global _last_gauge, _gauge
+    if PROC is None:
+        setup(None)
+
+    t = time.monotonic()
+    read_gauge = t - _last_gauge >= GAUGE_EVERY_S
+    if read_gauge:
+        _last_gauge = t
+    dets = _detections(message.get("detections"), frame.shape)
+    res = PROC.process(frame, dets, t=t, read_gauge=read_gauge)
+
+    if read_gauge:
+        _gauge = None if res.gauge_bar is None else {"value": round(float(res.gauge_bar), 2),
+                                                     "units": "bar"}
+    gauge = _gauge
+
+    markers = [_marker(c) for c in res.confirmed]
+    # closest marker is the one to report
+    aruco = min(markers, key=lambda m: m["x"] ** 2 + m["y"] ** 2 + m["z"] ** 2) if markers else None
 
     overlay = []
     if gauge:
         overlay.append(f"Gauge: {gauge['value']:.2f} {gauge['units']}")
+    if res.drill_ok:
+        overlay.append("Gauge < 2 bar: drill OK")
     if aruco:
         overlay.append(f"ArUco {aruco['id']}: x={aruco['x']:.2f} y={aruco['y']:.2f} z={aruco['z']:.2f} m")
-    return {"gauge": gauge, "aruco": aruco, "overlay_text": overlay}
+    return {"gauge": gauge, "aruco": aruco, "overlay_text": overlay,
+            "drill_ok": res.drill_ok, "markers": markers,
+            "events": [e for e in res.web() if e.get("target") != "valve"], "ms": round(res.ms, 1)}
+
+
+# ---- helpers ----
+def _intrinsics(camera_info):
+    """Intrinsics from the IPS calibration, or None to use the json / HFOV guess."""
+    if not camera_info:
+        return None
+    K = camera_info["camera_matrix"]
+    w, h = camera_info["frame_size"]
+    dist = camera_info.get("dist_coeffs")
+    dist = (0.0,) * 5 if dist is None else tuple(float(v) for v in np.ravel(dist))
+    return Intrinsics(float(K[0][0]), float(K[1][1]), float(K[0][2]), float(K[1][2]),
+                      int(w), int(h), dist, "ips")
+
+
+def _detections(raw, shape):
+    """The squarest gauge box from the IPS detections, as a Detection with a
+    normalised box. Empty if there isn't one big enough to read.
+
+    The dial is round so its box is about square. The model also puts tall
+    'Gauge' boxes on faces and on the stem/regulator body, and going by
+    confidence alone picked those."""
+    h, w = shape[:2]
+    boxes = []
+    for d in raw or ():
+        if str(d.get("label", "")).lower() != "gauge":      # IPS sends "Gauge"
+            continue
+        x0, y0, x1, y1 = (float(v) for v in d["bbox"])
+        if max(x0, y0, x1, y1) <= 1.5:                      # normalised, the checks want pixels
+            x0, x1, y0, y1 = x0 * w, x1 * w, y0 * h, y1 * h
+        bw, bh = x1 - x0, y1 - y0
+        if min(bw, bh) < MIN_GAUGE_BOX_PX:
+            continue
+        square = min(bw, bh) / max(bw, bh)
+        if square < MIN_GAUGE_SQUARE:
+            continue
+        boxes.append((square, float(d.get("confidence", 0.0)), (x0 / w, y0 / h, x1 / w, y1 / h)))
+    if not boxes:
+        return []
+    square, conf, bbox = max(boxes, key=lambda b: (round(b[0], 1), b[1]))   # squarest, then most confident
+    return [Detection("gauge", conf, bbox)]
+
+
+def _marker(c):
+    """ConfirmedMarker -> {"id", "x", "y", "z"} in metres (camera frame)."""
+    body = c.web()
+    return {"id": body["marker_id"], "x": body["x"], "y": body["y"], "z": body["z"]}
