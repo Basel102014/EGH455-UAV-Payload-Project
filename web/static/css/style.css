@@ -83,7 +83,7 @@ main { padding: 16px; max-width: 1200px; margin: 0 auto; }
 
 .grid-targets {
   display: grid;
-  grid-template-columns: 1.4fr 1fr 1fr;
+  grid-template-columns: fit-content(720px) 1fr 1fr;
   gap: 16px;
 }
 .grid-targets .large { grid-row: span 2; }
@@ -120,16 +120,26 @@ main { padding: 16px; max-width: 1200px; margin: 0 auto; }
 .muted { color: var(--muted); font-size: 0.85rem; }
 .last-update { margin-top: 10px; font-size: 0.75rem; color: var(--muted); }
 
+/* The frame is exactly as big as the picture the IPS sends: no fixed aspect box, no stretching,
+   no letterbox bars. min-size only applies while waiting for the first frame. */
 .video-frame {
   position: relative;
   background: #000;
   border-radius: var(--radius);
   overflow: hidden;
-  aspect-ratio: 4 / 3;
-  display: flex; align-items: center; justify-content: center;
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 320px; min-height: 180px;
 }
-.video-frame img { width: 100%; height: 100%; object-fit: contain; display: none; }
-.video-placeholder { color: var(--muted); font-size: 0.85rem; }
+.video-frame img { display: none; width: auto; height: auto; max-width: 100%; }
+/* Targets tab: 1:1 native pixels (scrolls instead of scaling if the window is narrower). */
+.video-card.large .video-frame { overflow: auto; }
+.video-card.large .video-frame img { max-width: none; }
+.video-placeholder {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: var(--muted); font-size: 0.85rem;
+}
 
 .targets-table { width: 100%; border-collapse: collapse; margin-top: 8px; }
 .targets-table th, .targets-table td { text-align: left; padding: 8px; border-bottom: 1px solid var(--panel-border); font-size: 0.9rem; }

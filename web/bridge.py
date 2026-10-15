@@ -23,25 +23,46 @@ POLL_S = 0.5
 ARUCO_REPEAT_S = 5.0   # while a marker stays in view, re-report it at most this often
 
 
-def aqs_to_sensors(r: dict) -> dict:
-    """AQS key names/units -> the dashboard's /api/sensors shape.
+# MiCS-6814 channel -> gas it is estimated as (see subsystems/aqs/sensors/gas_estimates.py)
+GAS_CHANNELS = (("reducing", "CO"), ("oxidising", "NO2"), ("nh3", "NH3"))
 
-    The MiCS-6814 only gives raw sensor resistances (ohms), not ppm, so the gas pills show
-    those honestly (in kOhm) rather than pretending to be CO / NO2 concentrations.
+
+def gas_from_estimates(est):
+    """AQS gas_estimates -> ({gas: ppm or None}, status dict for the UI).
+
+    These are approximate ppm-equivalents from the sensor's datasheet curves, only available
+    after the AQS warm-up + R0 baseline capture; until then every value is None and the
+    status says why, so the dashboard can show "warming up" instead of a number.
     """
-    def kohm(v):
-        return None if v is None else round(v / 1000.0, 2)
+    if not est:
+        return {}, None
+    channels = est.get("channels") or {}
+    gas, ch_status = {}, {}
+    for key, name in GAS_CHANNELS:
+        ch = channels.get(key) or {}
+        ppm = ch.get("estimated_ppm")
+        gas[name] = None if ppm is None else round(ppm, 3)
+        ch_status[name] = ch.get("status")
+    status = {
+        "state": est.get("status"),
+        "warmup_remaining_s": est.get("warmup_remaining_s"),
+        "baseline_samples": est.get("baseline_samples"),
+        "baseline_samples_required": est.get("baseline_samples_required"),
+        "channels": ch_status,
+    }
+    return gas, status
 
+
+def aqs_to_sensors(r: dict) -> dict:
+    """AQS key names/units -> the dashboard's /api/sensors shape."""
+    gas, gas_status = gas_from_estimates(r.get("gas_estimates"))
     return {
         "temperature": r.get("temperature_c"),
         "pressure": r.get("pressure_hpa"),
         "humidity": r.get("humidity_percent"),
         "light": r.get("light_lux"),
-        "gas": {
-            "oxidising_kOhm": kohm(r.get("oxidising_ohms")),
-            "reducing_kOhm": kohm(r.get("reducing_ohms")),
-            "nh3_kOhm": kohm(r.get("nh3_ohms")),
-        },
+        "gas": gas,                 # estimated ppm per gas (None until the AQS baseline is ready)
+        "gas_status": gas_status,
         "timestamp": r.get("timestamp"),
     }
 

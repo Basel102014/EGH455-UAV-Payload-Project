@@ -46,7 +46,7 @@ socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
 STATE = {
     "sensors": {
         "temperature": None, "pressure": None, "humidity": None,
-        "light": None, "gas": {}, "timestamp": None,
+        "light": None, "gas": {}, "gas_status": None, "timestamp": None,
     },
     "detections": {
         "valve": None,    # {"state": "open"/"closed", "confidence":.., "timestamp":..}
@@ -94,6 +94,7 @@ def ingest_sensors(data):
             "humidity": data.get("humidity"),
             "light": data.get("light"),
             "gas": data.get("gas", {}),
+            "gas_status": data.get("gas_status"),
             "timestamp": data["timestamp"],
         }
     db.insert_sensor_reading(data)

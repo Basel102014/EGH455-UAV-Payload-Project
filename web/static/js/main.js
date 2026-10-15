@@ -108,13 +108,30 @@ function renderSensors(s) {
 
   const gasGrid = document.getElementById("gasGrid");
   const gasKeys = Object.keys(s.gas || {});
-  if (gasKeys.length) {
-    gasGrid.innerHTML = gasKeys.map(k => `<span class="gas-pill">${k}: <b>${fmt(s.gas[k])}</b></span>`).join("");
+  const gs = s.gas_status;
+  if (gs && gs.state !== "ready") {
+    // Estimates need a warm-up + baseline capture first; say so instead of showing blanks.
+    gasGrid.innerHTML = `<span class="gas-pill">${gasStatusText(gs)}</span>`;
+  } else if (gasKeys.length) {
+    gasGrid.innerHTML = gasKeys.map(k => {
+      const v = s.gas[k];
+      const why = gs && gs.channels ? gs.channels[k] : null;
+      const val = (v == null) ? `<b>${why || "—"}</b>` : `<b>${fmtPpm(v)} ppm</b>`;
+      return `<span class="gas-pill">${k}: ${val}</span>`;
+    }).join("");
   }
 
   const label = new Date((s.timestamp || Date.now() / 1000) * 1000).toLocaleTimeString();
   pushPoint(chartEnv, label, [s.temperature, s.humidity, s.pressure, s.light]);
   updateGasChart(s.gas || {}, label);
+}
+
+function fmtPpm(v) { return v < 0.1 ? v.toFixed(3) : v.toFixed(2); }
+
+function gasStatusText(gs) {
+  if (gs.state === "warming up") return `Gas sensor warming up (${Math.ceil(gs.warmup_remaining_s || 0)} s left)`;
+  if (gs.state === "capturing R0") return `Gas baseline: ${gs.baseline_samples}/${gs.baseline_samples_required}`;
+  return `Gas estimates: ${gs.state || "unavailable"}`;
 }
 
 function fmt(v) { return (v === null || v === undefined) ? "—" : (typeof v === "number" ? v.toFixed(1) : v); }

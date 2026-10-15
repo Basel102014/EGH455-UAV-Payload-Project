@@ -6,7 +6,7 @@ dashboard on port 5000 in a thread of the same process, plus `web/bridge.py`, wh
 
 | Source | Becomes |
 |---|---|
-| `aqs.latest()` (1 Hz) | live gauges/charts + SQLite log. Gas shows MiCS-6814 *resistances* (kOhm), not ppm |
+| `aqs.latest()` (1 Hz) | live gauges/charts + SQLite log. Gas shows the AQS's estimated ppm for CO, NO2 and NH3 ("warming up" / baseline status until the estimator is ready) |
 | `taip.wait_jpeg()` | live video feed (every new annotated frame, no extra throttling) |
 | `taip.events_since()` | valve (Open/Closed) and gauge cards, spoken alerts, SQLite log |
 | `taip.latest()["analysis"]["aruco"]` | ArUCO card (`id`, `x`, `y`, `z`) |
