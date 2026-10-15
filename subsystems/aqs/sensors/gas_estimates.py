@@ -1,4 +1,3 @@
-"""Approximate MiCS-6814 gas equivalents from the rev-8 sensitivity graphs."""
 import math
 from statistics import linear_regression
 import time
