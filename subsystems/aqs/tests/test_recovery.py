@@ -201,10 +201,12 @@ class MainLifecycleTests(unittest.TestCase):
         self.aqs = Mock()
         self.ips = Mock()
         self.ips_factory = Mock(return_value=self.ips)
+        self.web_start = Mock()
         modules = {
             "shared.config": stub_module("config", TAIP=SimpleNamespace(mock=False, mock_image=None)),
             "subsystems.ips": stub_module("ips", IPS=self.ips_factory),
             "subsystems.aqs": stub_module("aqs", AirQualitySubsystem=Mock(return_value=self.aqs)),
+            "web": stub_module("web", start_server=self.web_start),
         }
         with patch.dict(sys.modules, modules):
             self.module = load_file("main_lifecycle_under_test", ROOT / "main.py")
@@ -218,6 +220,7 @@ class MainLifecycleTests(unittest.TestCase):
     def test_normal_interrupt_stops_both_subsystems(self):
         with patch.object(self.module.time, "sleep", side_effect=KeyboardInterrupt):
             self.module.main()
+        self.web_start.assert_called_once_with()
         self.aqs.stop.assert_called_once()
         self.ips.stop.assert_called_once()
 
@@ -248,6 +251,13 @@ class MainLifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "IPS stop failed"):
                 self.module.main()
         self.aqs.stop.assert_called_once()
+
+    def test_web_start_failure_stops_both_subsystems(self):
+        self.web_start.side_effect = RuntimeError("Web start failed")
+        with self.assertRaisesRegex(RuntimeError, "Web start failed"):
+            self.module.main()
+        self.aqs.stop.assert_called_once()
+        self.ips.stop.assert_called_once()
 
 
 if __name__ == "__main__":
