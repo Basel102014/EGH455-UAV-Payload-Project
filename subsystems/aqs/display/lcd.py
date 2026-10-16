@@ -13,7 +13,7 @@ class LCDDisplay:
             cs=1,
             dc="GPIO9",
             backlight="GPIO12",
-            rotation=270,
+            rotation=90,
             spi_speed_hz=10_000_000,
         )
         self.display.begin()
@@ -29,6 +29,9 @@ class LCDDisplay:
         self.font = ImageFont.truetype(UserFont, 14)
         self.small_font = ImageFont.truetype(UserFont, 11)
 
+    def update(self):
+        self.display.display(self.image)
+
     def clear(self):
         """Clear the display."""
         self.fill((0, 0, 0))
@@ -38,7 +41,7 @@ class LCDDisplay:
         self.draw.rectangle(
             (0, 0, self.width, self.height), fill=colour
         )
-        self.display.display(self.image)
+        self.update()
 
     def show_text(self, lines):
         """Display one or more lines of text."""
@@ -57,7 +60,7 @@ class LCDDisplay:
                 fill=(255, 255, 255),
             )
 
-        self.display.display(self.image)
+        self.update()
 
     def show_ip_page(self, ip_address):
         """Display the payload's network IP address."""
@@ -125,8 +128,8 @@ class LCDDisplay:
                 fill=(255, 255, 255),
             )
 
-        self.display.display(self.image)
-        
+        self.update()
+
     def invalid_camera_image(self):
         image = Image.new("RGB", (160, 80))
         draw = ImageDraw.Draw(image)
