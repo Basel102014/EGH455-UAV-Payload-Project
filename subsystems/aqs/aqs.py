@@ -32,6 +32,10 @@ class AirQualitySubsystem:
     UPDATE_INTERVAL_DISPLAY_S = 0.1
     RETRY_INTERVAL_S = 1.0
     SENSOR_STALE_AFTER_S = 4.0
+    TEMP_REFERENCE_CPU_C = 50.0
+    TEMP_CORRECTION_A = 0.493
+    TEMP_CORRECTION_B = 12.745
+    TEMP_CPU_SMOOTHING = 0.05
 
     def __init__(self):
         self.mics6814 = None
@@ -43,6 +47,8 @@ class AirQualitySubsystem:
         self._proximity_active = False
         self.current_page = self.PAGE_IP
         self.ip_address = self.get_ip_address()
+        
+        self._smoothed_cpu_temp = None
 
         self._stop = threading.Event()
         self._sensor_thread = threading.Thread(
@@ -120,7 +126,9 @@ class AirQualitySubsystem:
                 )
                 print(
                     f"[AQS] Sensor readings: "
-                    f"Env: {sensor_data['temperature_c']:.2f} C | "
+                    f"Env: {sensor_data['temperature_c']:.2f} C "
+                    f"(Raw: {sensor_data['temperature_raw_c']:.2f} C, "
+                    f"Offset: {sensor_data['temperature_offset_c']:.2f} C) | "
                     f"H: {sensor_data['humidity_percent']:.2f} % | "
                     f"P: {sensor_data['pressure_hpa']:.2f} hPa | "
                     f"Light: {sensor_data['light_lux']:.2f} lux | "
@@ -224,7 +232,35 @@ class AirQualitySubsystem:
         readings.update(self.bme280.read())
         readings.update(self.ltr559.read())
         readings.update(self.mics6814.read())
-        readings["pi_temperature_c"] = self.get_pi_temperature()
+
+        cpu_temp = self.get_pi_temperature()
+        readings["pi_temperature_c"] = cpu_temp
+
+        raw_temp = readings["temperature_c"]
+        readings["temperature_raw_c"] = raw_temp
+
+        if cpu_temp is not None:
+            # moving average of CPU temperature
+            if self._smoothed_cpu_temp is None:
+                self._smoothed_cpu_temp = cpu_temp
+            else:
+                alpha = self.TEMP_CPU_SMOOTHING
+                self._smoothed_cpu_temp = (
+                    alpha * cpu_temp
+                    + (1.0 - alpha) * self._smoothed_cpu_temp
+                )
+
+            # temp correction based on cpu temp
+            offset = (
+                self.TEMP_CORRECTION_A
+                * (self._smoothed_cpu_temp - self.TEMP_REFERENCE_CPU_C)
+                + self.TEMP_CORRECTION_B
+            )
+
+            readings["temperature_c"] = raw_temp - offset
+            readings["temperature_offset_c"] = offset
+        else:
+            readings["temperature_offset_c"] = 0.0
 
         return readings
 
