@@ -90,8 +90,9 @@ def darkness(gray: np.ndarray, r: float, cfg: GaugeConfig = GAUGE) -> np.ndarray
     ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
     bg = cv2.morphologyEx(small, cv2.MORPH_CLOSE, ker)
     bg = cv2.resize(bg, (g.shape[1], g.shape[0]), interpolation=cv2.INTER_LINEAR)
-    bg = np.maximum(bg.astype(np.float32), g.astype(np.float32))
-    return np.clip((bg - g) / np.maximum(bg, 20.0), 0.0, 1.0)
+    bg = cv2.max(bg, g).astype(np.float32)
+    # already 0 to 1 since g <= bg, so no clip needed
+    return (bg - g) / np.maximum(bg, 20.0)
 
 
 def ink_gray(bgr: np.ndarray, cfg: GaugeConfig = GAUGE) -> np.ndarray:
@@ -104,7 +105,8 @@ def ink_gray(bgr: np.ndarray, cfg: GaugeConfig = GAUGE) -> np.ndarray:
         return gray
     # max - min channel, not saturation: near black pixels have noisy saturation
     # (camera colour cast) but their channels are all low so the difference is small
-    chroma = bgr.max(axis=2).astype(np.int16) - bgr.min(axis=2)
+    b, g, r = cv2.split(bgr)
+    chroma = cv2.subtract(cv2.max(cv2.max(b, g), r), cv2.min(cv2.min(b, g), r))
     coloured = chroma > cfg.colour_chroma
     k = cfg.colour_grow
     coloured = cv2.dilate(coloured.astype(np.uint8), np.ones((k, k), np.uint8)).astype(bool)
@@ -126,6 +128,11 @@ def drop_arcs(binary: np.ndarray, cx: float, cy: float, rmax: float,
     arc = cv2.morphologyEx(wide, cv2.MORPH_OPEN, np.ones((run, 1), np.uint8)) & pol
     back = cv2.warpPolar(arc, (binary.shape[1], binary.shape[0]), (cx, cy), rmax,
                          cv2.WARP_POLAR_LINEAR | cv2.WARP_INVERSE_MAP)
+    # the inverse warpPolar leaves whatever was in memory outside rmax, which
+    # made FESTO reads change from run to run on the same frame. clear it
+    yy, xx = np.ogrid[:binary.shape[0], :binary.shape[1]]
+    r_ok = rmax * (W - 1) / W                   # last polar column rounds off the edge too
+    back[(xx - cx) ** 2 + (yy - cy) ** 2 > r_ok * r_ok] = 0
     back = cv2.dilate((back > 0).astype(np.uint8), np.ones((3, 3), np.uint8))
     return binary & (1 - back)
 
@@ -214,41 +221,67 @@ def find_ticks(dark: np.ndarray, cx: float, cy: float, r: float,
 def _tick_blobs(binary, cx, cy, r, r_lo, r_hi, cfg):
     """Keep the blobs in the mask that are tick sized, long and point at the centre."""
     n, labels, stats, cents = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    none = np.zeros((0, 7), np.float64)
+    if n <= 1:
+        return none
 
+    # size and radius checks on every blob at once (cheap, from the stats)
+    area = stats[:, cv2.CC_STAT_AREA]
+    rf = np.hypot(cents[:, 0] - cx, cents[:, 1] - cy) / r
     a_lo, a_hi = cfg.tick_area_lo * r * r, cfg.tick_area_hi * r * r
+    cand = (area >= a_lo) & (area <= a_hi) & (area >= 4) & (rf >= r_lo) & (rf <= r_hi)
+    cand[0] = False                                     # background
+    if not cand.any():
+        return none
+
+    # shape of every candidate blob in one pass over the pixels instead of a
+    # loop per blob (that loop was ~40% of the read time)
+    idx = np.flatnonzero(binary)
+    lab = labels.ravel()[idx]
+    sel = cand[lab]
+    idx, lab = idx[sel], lab[sel]
+    ys, xs = np.divmod(idx, binary.shape[1])
+    dx = xs - cents[lab, 0]
+    dy = ys - cents[lab, 1]
+    den = np.maximum(area - 1, 1).astype(np.float64)   # np.cov's n - 1
+    sxx = np.bincount(lab, dx * dx, n) / den
+    syy = np.bincount(lab, dy * dy, n) / den
+    sxy = np.bincount(lab, dx * dy, n) / den
+    # eigenvalues of the 2x2 covariance, small then big
+    mid = (sxx + syy) / 2
+    rt = np.sqrt(((sxx - syy) / 2) ** 2 + sxy ** 2)
+    ev0, ev1 = mid - rt, mid + rt
+
+    # outer end of each blob = its pixel furthest from the centre (first one on a tie)
+    d = np.hypot(xs - cx, ys - cy)
+    o = np.lexsort((-np.arange(len(d)), d, lab))
+    last = np.r_[np.nonzero(np.diff(lab[o]))[0], len(o) - 1]
+    far = np.zeros(n, np.int64)
+    far[lab[o[last]]] = o[last]
+
     cos_align = math.cos(math.radians(cfg.tick_align_deg))
     out = []
-    for i in range(1, n):
-        area = stats[i, cv2.CC_STAT_AREA]
-        if not (a_lo <= area <= a_hi) or area < 4:
-            continue
-        px, py = cents[i]
-        rf = math.hypot(px - cx, py - cy) / r
-        if not (r_lo <= rf <= r_hi):
-            continue
-        bx, by = stats[i, cv2.CC_STAT_LEFT], stats[i, cv2.CC_STAT_TOP]
-        bw, bh = stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT]
-        ys, xs = np.nonzero(labels[by:by + bh, bx:bx + bw] == i)
-        xs = xs + bx
-        ys = ys + by
-        if len(xs) < 4:
-            continue
-        cov = np.cov(np.stack([xs, ys]).astype(np.float64))
-        ev, evec = np.linalg.eigh(cov)
-        if ev[0] <= 1e-6:
-            ev = ev.copy(); ev[0] = 1e-3
-        elong = math.sqrt(ev[1] / ev[0])
+    for i in np.nonzero(cand)[0]:
+        e0, e1 = float(ev0[i]), float(ev1[i])
+        if e0 <= 1e-6:
+            e0 = 1e-3
+        elong = math.sqrt(e1 / e0)
         if elong < cfg.tick_elong:
             continue
-        rad = np.array([px - cx, py - cy]) / max(rf * r, 1e-6)
-        if abs(float(evec[:, 1] @ rad)) < cos_align:
+        px, py = cents[i]
+        # direction of the long axis
+        a, b, c = sxx[i], sxy[i], syy[i]
+        v1, v2 = (b, e1 - a), (e1 - c, b)
+        vx, vy = v1 if abs(v1[0]) + abs(v1[1]) >= abs(v2[0]) + abs(v2[1]) else v2
+        nv = math.hypot(vx, vy)
+        if nv == 0:                                     # round blob, sxy = 0 and sxx = syy
+            vx, vy, nv = 1.0, 0.0, 1.0
+        rad_n = max(rf[i] * r, 1e-6)
+        if abs((vx * (px - cx) + vy * (py - cy)) / (nv * rad_n)) < cos_align:
             continue
-        d = np.hypot(xs - cx, ys - cy)
-        j = int(np.argmax(d))
+        j = far[i]
         ang = math.degrees(math.atan2(py - cy, px - cx)) % 360.0
-        length = 4.0 * math.sqrt(ev[1])
-        width = 4.0 * math.sqrt(ev[0])
-        out.append((ang, xs[j], ys[j], rf, length, width, area))
+        out.append((ang, xs[j], ys[j], rf[i], 4.0 * math.sqrt(e1), 4.0 * math.sqrt(e0), area[i]))
     return np.array(out, np.float64).reshape(-1, 7)
 
 
