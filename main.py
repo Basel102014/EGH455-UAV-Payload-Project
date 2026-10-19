@@ -6,11 +6,13 @@ UAV payload entry point. Run from the repo root:
 Each subsystem runs in its own thread and shares data through shared.state.
 """
 import argparse
+from contextlib import ExitStack
 import time
 
 from shared.config import TAIP
 from subsystems.ips import IPS
 from subsystems.aqs import AirQualitySubsystem
+import web
 
 
 def main() -> None:
@@ -29,26 +31,25 @@ def main() -> None:
         TAIP.mock = True
         TAIP.mock_image = a.mock or None
 
-    ips = IPS(TAIP)
-    aqs = AirQualitySubsystem()
+    with ExitStack() as cleanup:
+        try:
+            aqs = AirQualitySubsystem()
+            cleanup.callback(aqs.stop)
 
-    ips.start()
-    aqs.start()
+            ips = IPS(TAIP)
+            ips.start()
+            cleanup.callback(ips.stop)
+            aqs.start()
+            web.start_server()      # dashboard on http://<pi-ip>:5000 (see web/README.md)
 
-    # Other subsystems start here, each in its own thread, e.g.:
-    #   drill = Drill(...); drill.start()
-    #   web.start_server(...)
+            # Other subsystems start here, each in its own thread, e.g.:
+            #   drill = Drill(...); drill.start()
 
-    try:
-        while True:
-            time.sleep(1)
+            while True:
+                time.sleep(1)
 
-    except KeyboardInterrupt:
-        print("\nStopping...")
-
-    finally:
-        aqs.stop()
-        ips.stop()
+        except KeyboardInterrupt:
+            print("\nStopping...")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ project-env/
 
 # Logs
 logs/
+temperature_tests/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -231,3 +232,6 @@ __marimo__/
 # OS
 .DS_Store
 Thumbs.db
+
+# Payload runtime logs (IPS detections/targets, web SQLite DB)
+logs/

@@ -1,0 +1,2 @@
+# OBSOLETE - superseded by payload.service (the dashboard now runs inside main.py).
+# Safe to remove: git rm web/deploy/gcs-gunicorn.service

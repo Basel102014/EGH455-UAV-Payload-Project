@@ -4,6 +4,7 @@ from enviroplus import gas
 from PIL import Image, ImageDraw
 
 from subsystems.aqs.aqs import AirQualitySubsystem
+from subsystems.aqs.sensors.gas_estimates import format_gas_estimates
 
 
 def make_camera_image(step=0):
@@ -55,6 +56,7 @@ def print_readings(data):
         f"RED: {data['reducing_ohms'] / 1000:.2f} kOhm | "
         f"NH3: {data['nh3_ohms'] / 1000:.2f} kOhm"
     )
+    print(format_gas_estimates(data["gas_estimates"]))
 
 
 def check_page_functions(aqs):
