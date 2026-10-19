@@ -28,7 +28,7 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
@@ -108,6 +108,14 @@ def ink_gray(bgr: np.ndarray, cfg: GaugeConfig = GAUGE) -> np.ndarray:
     b, g, r = cv2.split(bgr)
     chroma = cv2.subtract(cv2.max(cv2.max(b, g), r), cv2.min(cv2.min(b, g), r))
     coloured = chroma > cfg.colour_chroma
+    if cfg.colour_blue:
+        # a small or soft dial blurs the thin blue ticks into the white face and
+        # they drop under the chroma limit, then the psi ticks get read as bar
+        # ticks. so anything bluer than the face's own colour cast goes too
+        blue = cv2.subtract(b, cv2.max(g, r)).astype(np.int16)
+        face = gray > np.percentile(gray, 70)
+        cast = float(np.median(blue[face])) if face.any() else 0.0
+        coloured |= blue > cast + cfg.colour_blue
     k = cfg.colour_grow
     coloured = cv2.dilate(coloured.astype(np.uint8), np.ones((k, k), np.uint8)).astype(bool)
     gray = gray.copy()
@@ -827,6 +835,11 @@ class GaugeReader:
         rr = max(ew, eh) / 2
         if ex - rr < 0 or ey - rr < 0 or ex + rr > w or ey + rr > h:
             return GaugeReading(False, reason="dial cut off by the box")
+        # too few pixels per tick and the 0 tick gets picked wrong (reads come
+        # out 0.5 bar off), so reject small dials instead of guessing
+        ring_px = rr / f2w[0, 0]
+        if ring_px < cfg.min_ring_px:
+            return GaugeReading(False, reason=f"dial too small ({ring_px:.0f} px)", n_ticks=len(ticks))
 
         # for drawing
         w2r = np.vstack([A, [0, 0, 1]])
@@ -836,12 +849,14 @@ class GaugeReader:
 
         dark_n = dark
         if cfg.ignore_colour and work.ndim == 3:
-            # needle on the plain grey image: masking the blue scale cuts gaps in the
-            # pointer where it crosses it, then the pointer looks short and the tail wins
-            plain = cv2.warpAffine(cv2.cvtColor(work, cv2.COLOR_BGR2GRAY), A, (S, S),
+            # needle with the blue taken out but the mask not grown: growing it cuts
+            # gaps in the pointer where it crosses the blue scale, and leaving the blue
+            # in lets the tail run on into the psi print. either way the tail can win
+            plain = cv2.warpAffine(ink_gray(work, replace(cfg, colour_grow=1)), A, (S, S),
                                    flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
             dark_n = darkness(plain, R, cfg)
-        theta, reach, _, spread, pol, decided, wratio = needle_angle(dark_n, C, R, cfg)
+        theta, reach, _, spread, pol, decided, wratio = needle_angle(
+            dark_n, C, R, cfg)
 
         dbg = {}
         if debug:

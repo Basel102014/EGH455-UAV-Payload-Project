@@ -23,6 +23,8 @@ class GaugeConfig:
     spacing_tol: float = 0.25
     ignore_colour: bool = False      # treat coloured print as background
     colour_chroma: int = 40          # max - min channel above this counts as coloured
+    colour_blue: int = 12            # blue - max(green, red) above the face's cast counts as coloured too
+                                     # (thin blue print on a small dial blurs under colour_chroma). 0 = off
     colour_grow: int = 3             # px, grow the coloured mask a little so its edges go too
     cut_arcs: bool = False           # cut printed arcs out of the tick mask
     # where the longest ticks we find sit, in bar past each whole bar. FESTO's
@@ -77,6 +79,8 @@ class GaugeConfig:
                                      # an end tick missing): take the one this close to upright.
                                      # they're 1 bar (~27 deg) apart, so keep this under half that
     min_ellipse_ratio: float = 0.45  # any flatter and the view is too oblique
+    min_ring_px: float = 54.0        # tick ring radius in the frame, px. smaller dials get rejected:
+                                     # at 45-51 px about 1 in 3 Bourdon reads came out 0.5 bar off
     clamp_low_bar: float = -0.3      # below this reject, between this and 0 clamp to 0
 
 
@@ -194,7 +198,8 @@ GAUGE = GaugeConfig()
 # FESTO regulator gauge: small ticks every 0.25 bar, joined onto a black arc, and
 # a blue psi scale printed inside the bar scale
 GAUGE_FESTO = GaugeConfig(name="festo", tick_step_bar=0.25, spacing_mults=(1,),
-                          ignore_colour=True, cut_arcs=True, big_tick_bar=0.5)
+                          ignore_colour=True, cut_arcs=True, big_tick_bar=0.5,
+                          min_ring_px=80.0)    # the 0.25 bar ticks blur together below this
 GAUGE_MODELS = (GAUGE, GAUGE_FESTO)
 GAUGE_FILTER = GaugeFilterConfig()
 CAMERA = CameraConfig()
