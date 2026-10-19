@@ -10,6 +10,8 @@ from contextlib import ExitStack
 import time
 
 from shared.config import TAIP
+from shared.state import taip
+from subsystems.drill import drill
 from subsystems.ips import IPS
 from subsystems.aqs import AirQualitySubsystem
 import web
@@ -42,11 +44,17 @@ def main() -> None:
             aqs.start()
             web.start_server()      # dashboard on http://<pi-ip>:5000 (see web/README.md)
 
-            # Other subsystems start here, each in its own thread, e.g.:
-            #   drill = Drill(...); drill.start()
+            drill.initialize_mechanism()     # lock the servo retracted at start
+            drilled = False
 
             while True:
-                time.sleep(1)
+                # drill_ok = gauge confirmed under 2 bar. it stays True once set,
+                # so the flag makes the drill run only once
+                analysis = taip.latest().get("analysis") or {}
+                if not drilled and analysis.get("drill_ok"):
+                    drill.trigger_drilling_thread()
+                    drilled = True
+                time.sleep(0.2)
 
         except KeyboardInterrupt:
             print("\nStopping...")
