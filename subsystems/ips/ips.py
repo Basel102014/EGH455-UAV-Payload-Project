@@ -29,15 +29,12 @@ from .tracker import SightingTracker
 
 DEFAULT_LABELS = ["Closed", "Gauge", "Open"]
 
-# Second, higher resolution output from the same camera, only used to read the gauge
-# (the 640 network frame is too small to read the dial from more than ~0.5 m away).
-# 4:3 like the sensor, so it's the same picture as the network frame without the bars.
-# Same fps as the network output: mixing fps on one camera can stall an OAK-D Lite.
-# None = off (gauge read on the network frame).
-GAUGE_FRAME_SIZE = (1440, 1080)
-GAUGE_FRAME_MAX_AGE_S = 0.5           # don't pair a detection with a gauge frame older than this
-GAUGE_STALL_S = 5.0                   # no network frame for this long with the gauge output on ->
-                                      # turn the gauge output off and restart the camera without it
+# Higher res copy of the camera picture, only used to read the gauge (the 640 network
+# frame is too small to read the dial from far away). 4:3 like the sensor, so it's the
+# same picture as the network frame without the bars. JPEG'd on the camera so it adds
+# only a few MB/s over USB. None = off (gauge read on the network frame like before).
+GAUGE_FRAME_SIZE = (1920, 1440)
+GAUGE_DECODE_EVERY_S = 0.2            # analysis only reads the gauge this often
 
 
 def valve_state(label: str):
@@ -58,9 +55,8 @@ class IPS:
         self._last_web = self._last_lcd = 0.0
         self.analysis_errors = 0
         self.status = "starting"
-        self._gauge_raw = None                # newest high-res ImgFrame (not converted yet)
-        self._gauge_bgr = None                # its BGR copy, made only when a gauge is detected
-        self._gauge_off = False               # set if the camera wouldn't start with the gauge output
+        self._gauge_jpg, self._gauge_rx = None, 0.0   # newest high-res JPEG from the camera, when it came
+        self._gauge_bgr, self._gauge_t = None, 0.0   # last decoded one and when
 
     # ------------------------------------------------------------- lifecycle
     def start(self) -> None:
@@ -168,26 +164,21 @@ class IPS:
             self.tracker.ensure_labels(labels)
             q_rgb = det.passthrough.createOutputQueue(maxSize=4, blocking=False)
             q_det = det.out.createOutputQueue(maxSize=4, blocking=False)
-            q_gauge = self._gauge_queue(camera, dai, cfg.camera_fps)
-            try:
-                pipeline.start()
-            except Exception:
-                if q_gauge is not None:
-                    # the extra output might be what broke it, so the retry goes without it
-                    self._gauge_off = True
-                    print("[IPS] pipeline failed with the gauge frame on; retrying without it", flush=True)
-                raise
+            q_gauge = None
+            if GAUGE_FRAME_SIZE:
+                hires = camera.requestOutput(GAUGE_FRAME_SIZE, dai.ImgFrame.Type.NV12, fps=cfg.camera_fps)
+                enc = pipeline.create(dai.node.VideoEncoder).build(
+                    hires, frameRate=cfg.camera_fps, profile=dai.VideoEncoderProperties.Profile.MJPEG, quality=90)
+                q_gauge = enc.out.createOutputQueue(maxSize=1, blocking=False)
+            self._gauge_jpg = self._gauge_bgr = None
+            pipeline.start()
             device = pipeline.getDefaultDevice()
             self.status = "running"
             print(f"[IPS] running {Path(cfg.archive).name} on {device.getDeviceName()}", flush=True)
 
             first = True
             while pipeline.isRunning() and not self._stop.is_set():
-                if q_gauge is None:
-                    img, dets = q_rgb.get(), q_det.get()
-                else:
-                    # the first frame waits longer while the model loads
-                    img, dets = self._get_or_stall(q_rgb, q_det, 3 * GAUGE_STALL_S if first else GAUGE_STALL_S)
+                img, dets = q_rgb.get(), q_det.get()
                 frame = img.getCvFrame()
                 if first:
                     self.lb = Letterbox(frame.shape[1], frame.shape[0], cfg.content_aspect)
@@ -202,62 +193,27 @@ class IPS:
                         "bbox": [round(float(v), 4) for v in (d.xmin, d.ymin, d.xmax, d.ymax)],
                         "valve_state": valve_state(label),
                     })
-                if q_gauge is not None:
-                    g = q_gauge.tryGet()
-                    if g is not None:
-                        self._gauge_raw, self._gauge_bgr = g, None
+                gauge_frame = self._gauge_frame(q_gauge, detections) if q_gauge is not None else None
                 self._process(frame, {"timestamp": time.time(), "frame_seq": dets.getSequenceNum(),
-                                      "fps": round(self.fps, 1), "detections": detections},
-                              gauge_frame=self._gauge_frame(img, detections))
+                                      "fps": round(self.fps, 1), "detections": detections}, gauge_frame)
             if not self._stop.is_set():
                 raise RuntimeError("camera pipeline stopped")
 
-    def _gauge_queue(self, camera, dai, fps):
-        """Queue for the high-res gauge output, or None if it's off or the camera won't give it."""
-        self._gauge_raw = self._gauge_bgr = None
-        if not GAUGE_FRAME_SIZE or self._gauge_off:
+    def _gauge_frame(self, q_gauge, detections):
+        """Newest high-res frame as BGR, only while a gauge is detected (None otherwise).
+        Decoded at most every GAUGE_DECODE_EVERY_S, the same frame is reused in between."""
+        now = time.monotonic()
+        msg = q_gauge.tryGet()
+        if msg is not None:
+            self._gauge_jpg, self._gauge_rx = msg, now
+        if self._gauge_jpg is None or now - self._gauge_rx > 1.0:     # none, or it's stopped coming
             return None
-        try:
-            out = camera.requestOutput(GAUGE_FRAME_SIZE, dai.ImgFrame.Type.NV12, fps=fps)
-            print(f"[IPS] gauge frame {GAUGE_FRAME_SIZE[0]}x{GAUGE_FRAME_SIZE[1]} @ {fps} fps", flush=True)
-            return out.createOutputQueue(maxSize=1, blocking=False)
-        except Exception as e:
-            print(f"[IPS] no high-res gauge frame ({e!r}); gauge is read on the network frame", flush=True)
+        if not any(d["label"].lower() == "gauge" for d in detections):
             return None
-
-    def _get_or_stall(self, q_rgb, q_det, timeout_s):
-        """q_rgb.get(), q_det.get() but give up after timeout_s. A camera that stops
-        sending with the gauge output on would otherwise hang IPS with no error."""
-        from datetime import timedelta
-        wait = timedelta(seconds=timeout_s)
-        img = q_rgb.get(wait)
-        dets = q_det.get(wait) if img is not None else None
-        if img is None or dets is None:
-            self._gauge_off = True
-            raise RuntimeError(f"no frames for {timeout_s:.0f} s with the gauge frame on; "
-                               "restarting the camera without it")
-        return img, dets
-
-    def _gauge_frame(self, img, detections):
-        """BGR high-res frame for analysis, only when a gauge is detected and the frame is recent.
-        Converted once per camera frame (NV12 -> BGR is the slow part)."""
-        if (self._gauge_raw is None or self._gauge_off
-                or not any(d["label"].lower() == "gauge" for d in detections)):
-            return None
-        try:
-            age = abs((img.getTimestamp() - self._gauge_raw.getTimestamp()).total_seconds())
-        except Exception:
-            age = 0.0
-        if age > GAUGE_FRAME_MAX_AGE_S:
-            return None
-        if self._gauge_bgr is None:
-            try:
-                self._gauge_bgr = self._gauge_raw.getCvFrame()
-            except Exception as e:
-                # don't take the detector down over the gauge frame
-                print(f"[IPS] gauge frame conversion failed ({e!r}); gauge back on the network frame", flush=True)
-                self._gauge_off = True
-                return None
+        if self._gauge_bgr is None or now - self._gauge_t >= GAUGE_DECODE_EVERY_S:
+            img = cv2.imdecode(np.asarray(self._gauge_jpg.getData(), np.uint8), cv2.IMREAD_COLOR)
+            if img is not None:
+                self._gauge_bgr, self._gauge_t = img, now
         return self._gauge_bgr
 
     # ------------------------------------------------------------- mock
