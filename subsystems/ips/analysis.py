@@ -137,12 +137,15 @@ def process_frame(frame, message, gauge_frame=None):
     # closest marker is the one to report
     aruco = min(markers, key=lambda m: m["x"] ** 2 + m["y"] ** 2 + m["z"] ** 2) if markers else None
 
+    # one line only (two lines overlap on the feed): what's being detected right now,
+    # the gauge if it's in view, else the closest ArUco marker
     overlay = []
-    if gauge:
+    gauge_seen = any(str(d.get("label", "")).lower() == "gauge" for d in message.get("detections") or ())
+    if gauge and gauge_seen:
         # follows the drill flag (confirmed under 2 bar, latched until reset_gauge())
         status = "Drilling" if drill_ok else "Not Drilling"
         overlay.append(f"Gauge: {gauge['value']:.2f} {gauge['units']} - {status}")
-    if aruco:
+    elif aruco:
         overlay.append(f"ArUco {aruco['id']}: x={aruco['x']:.2f} y={aruco['y']:.2f} z={aruco['z']:.2f} m")
     return {"gauge": gauge, "aruco": aruco, "overlay_text": overlay,
             "drill_ok": drill_ok, "markers": markers,
