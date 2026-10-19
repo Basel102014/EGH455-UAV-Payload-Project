@@ -128,9 +128,9 @@ def process_frame(frame, message):
 
     overlay = []
     if gauge:
-        overlay.append(f"Gauge: {gauge['value']:.2f} {gauge['units']}")
-    if res.drill_ok:
-        overlay.append("Gauge < 2 bar: drill OK")
+        # follows the drill flag (confirmed under 2 bar, latched until reset_gauge())
+        status = "Drilling" if res.drill_ok else "Not Drilling"
+        overlay.append(f"Gauge: {gauge['value']:.2f} {gauge['units']} - {status}")
     if aruco:
         overlay.append(f"ArUco {aruco['id']}: x={aruco['x']:.2f} y={aruco['y']:.2f} z={aruco['z']:.2f} m")
     return {"gauge": gauge, "aruco": aruco, "overlay_text": overlay,
