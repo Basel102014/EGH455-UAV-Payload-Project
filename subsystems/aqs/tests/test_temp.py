@@ -9,13 +9,13 @@ from subsystems.aqs.sensors.bme280_sensor import BME280Sensor
 
 
 SAMPLE_INTERVAL_S = 2.0
-STAGE_DURATION_S = 600.0
+STAGE_DURATION_S = 60.0
 AMBIENT_REFERENCE_C = 24.0
 OUTPUT_DIR = Path("temperature_tests")
 
 STAGES = [
-    # ("idle", 0),
-    # ("light", 1),
+    ("idle", 0),
+    ("light", 1),
     ("heavy", 4),
 ]
 
