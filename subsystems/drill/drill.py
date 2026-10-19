@@ -30,7 +30,10 @@ def initialize_mechanism():
     """Call this once at the very start of your main payload script."""
     print("Initializing drill: Locking servo to 0° (Fully Retracted)")
     punch_servo.angle = START_ANGLE
-    # The servo will now actively hold this position against gravity and vibration
+    # give it time to get there, then stop the pulses. gpiozero's software PWM
+    # wobbles on a busy Pi and the servo twitches while it's being driven
+    time.sleep(0.5)
+    punch_servo.detach()
 
 def simulate_soil_sampling():
     global is_sampling
@@ -50,7 +53,10 @@ def simulate_soil_sampling():
         time.sleep(STEP_DELAY)
         
     print("Sampling complete. Mechanism locked at 0°.")
-    
+    # stop the pulses again so it doesn't twitch while parked
+    time.sleep(0.3)
+    punch_servo.detach()
+
     is_sampling = False
 
 def trigger_drilling_thread():
