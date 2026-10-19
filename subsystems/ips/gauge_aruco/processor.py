@@ -156,19 +156,8 @@ class TaipProcessor:
 
         rd = filt = bbox = None
         if read_gauge:
-            bbox = self._find_gauge(frame, gauge_bbox, t)
-            if bbox is not None:
-                rd = self.gauge.read(frame, bbox)
-                if self.search_gauge and gauge_bbox is None:
-                    if rd.valid:
-                        self._track, self._track_t = bbox_from_reading(rd), t
-                    elif t - self._track_t > self.track_hold_s:
-                        # one bad frame shouldn't lose the gauge, but drop it
-                        # after a while in case it has really gone
-                        self._track = None
-            # update even with no box so old readings age out of the median
-            filt = self.gauge_filter.update(rd or GaugeReading(False, reason="no gauge box"), t)
-            events += self.gauge_reporter.update(filt, t)
+            rd, filt, bbox, gauge_events = self.process_gauge(frame, gauge_bbox, t)
+            events += gauge_events
 
         return TaipResult(t=t, aruco=ar, markers=markers, gauge=rd, gauge_filtered=filt,
                           gauge_bbox=bbox, detections=detections,
@@ -176,4 +165,27 @@ class TaipProcessor:
                           valve_states=self.valve_switch.states,
                           drill_ok=self.gauge_filter.latched, events=events,
                           ms=(time.perf_counter() - t0) * 1000.0)
+
+    def process_gauge(self, frame: np.ndarray, gauge_bbox=None, t: float | None = None):
+        """Only the gauge part of process(): read, filter, report.
+        Returns (reading or None, FilteredGauge, px box or None, events).
+
+        It only touches the gauge state, so it can run on a worker thread while
+        process(read_gauge=False) carries on with ArUco on the main one.
+        Don't run two of these at once, or this alongside reset_gauge()."""
+        t = time.monotonic() if t is None else t
+        rd = None
+        bbox = self._find_gauge(frame, gauge_bbox, t)
+        if bbox is not None:
+            rd = self.gauge.read(frame, bbox)
+            if self.search_gauge and gauge_bbox is None:
+                if rd.valid:
+                    self._track, self._track_t = bbox_from_reading(rd), t
+                elif t - self._track_t > self.track_hold_s:
+                    # one bad frame shouldn't lose the gauge, but drop it
+                    # after a while in case it has really gone
+                    self._track = None
+        # update even with no box so old readings age out of the median
+        filt = self.gauge_filter.update(rd or GaugeReading(False, reason="no gauge box"), t)
+        return rd, filt, bbox, self.gauge_reporter.update(filt, t)
 
