@@ -44,17 +44,17 @@ def main() -> None:
             aqs.start()
             web.start_server()      # dashboard on http://<pi-ip>:5000 (see web/README.md)
 
-            drill.initialize_mechanism()     # lock the servo retracted at start
-            drilled = False
+            # drill.initialize_mechanism()     # lock the servo retracted at start
+            # drilled = False
 
             while True:
                 # drill_ok = gauge confirmed under 2 bar. it stays True once set,
                 # so the flag makes the drill run only once
-                analysis = taip.latest().get("analysis") or {}
-                if not drilled and analysis.get("drill_ok"):
-                    drill.trigger_drilling_thread()
-                    drilled = True
-                time.sleep(0.2)
+                # analysis = taip.latest().get("analysis") or {}
+                # if not drilled and analysis.get("drill_ok"):
+                #     drill.trigger_drilling_thread()
+                #     drilled = True
+                time.sleep(1)
 
         except KeyboardInterrupt:
             print("\nStopping...")
