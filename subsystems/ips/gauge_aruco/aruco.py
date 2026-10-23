@@ -1,29 +1,3 @@
-"""ArUco marker detection and pose estimation.
-
-ArucoReader.detect() gives the ID and pose of every marker in a frame.
-MarkerFilter only passes a marker on once it's been seen in 3 of the last 5
-frames, and takes the median of its position. That goes to the web.
-
-Steps (all OpenCV):
-  1. grey, shrink to 960 px wide (faster, and the marker is still >40 px)
-  2. close + open to wipe out the netting in front of the wall, with two
-     kernel sizes so thin and thick strands are both handled. Without this
-     nothing decodes behind the net
-  3. cv2.aruco finds the square and reads the ID (5x5_100, and 4x4_50 for
-     the Canvas printout)
-  4. reject markers cut off by the image edge, too small or too oblique
-  5. refine the corners on the full res frame: fit a line to each side of
-     the black square and intersect them. Net strands crossing a side get
-     thrown out as outliers (cornerSubPix was a lot worse behind the net)
-  6. solvePnP (IPPE_SQUARE) with the 200 mm side gives the pose. Reject it if
-     the reprojection error or range is off
-
-Anything that fails a check comes back valid=False with a reason, rather than
-giving a wrong ID or position.
-
-Quick test on its own (from the folder holding taip/):
-  python -m taip.aruco oak --show     or   python -m taip.aruco clip.mp4
-"""
 from __future__ import annotations
 
 import time
@@ -46,19 +20,18 @@ class Pose:
 
     @property
     def camera_frame(self) -> np.ndarray:
-        """UAV position relative to the marker, in camera axes (x right, y down,
-        z forward). What we send to the web."""
+        """UAV position relative to the marker in camera axes (x right, y down, z forward)."""
         return -self.tvec.reshape(3)
 
     @property
     def marker_frame(self) -> np.ndarray:
-        """UAV position in marker axes (x along the wall, y up, z out of the wall). Logged only."""
+        """UAV position in marker axes (x along the wall, y up, z out of the wall)."""
         return (-cv2.Rodrigues(self.rvec)[0].T @ self.tvec.reshape(3, 1)).reshape(3)
 
 
 @dataclass
 class MarkerDetection:
-    """One decoded marker in one frame. valid=False means see reason."""
+    """One decoded marker in one frame."""
     marker_id: int
     dictionary: str
     corners: np.ndarray              # 4x2, TL TR BR BL like opencv
@@ -82,7 +55,7 @@ class ArucoResult:
     """Everything detect() found in one frame."""
     markers: list                    # all decoded markers, valid or not
     ms: float = 0.0
-    intr: Intrinsics | None = field(default=None, repr=False)   # what the pose used, for drawing
+    intr: Intrinsics | None = field(default=None, repr=False)   # used for drawing
 
     @property
     def valid(self) -> list:
@@ -98,15 +71,7 @@ def net_filter(gray: np.ndarray, k: int) -> np.ndarray:
 
 def _side_line(g, p0, p1, inward, cell, cfg: ArucoConfig):
     """Fit a line to the side p0->p1 of the black square.
-
-    At points along the side, sample an intensity profile across the edge.
-    The edge is where (mean of a small box on the inside) - (mean of a small
-    box on the outside) is most negative. A box instead of a one-pixel
-    gradient means a thin net strand next to the edge doesn't win. Then fit a
-    line through those points (Huber, outliers dropped). The ends of the side
-    are skipped so a net knot on a corner doesn't matter.
-    Returns (point, direction, inlier fraction, rms px) or None.
-    """
+    Returns (point, direction, inlier fraction, rms px) or None."""
     step = 0.5                                           # px between profile samples
     half = max(3.0, cfg.edge_search_cells * cell)        # search this far either side
     bw = max(2, int(round(0.3 * cell / step)))           # box width, in samples
@@ -118,7 +83,7 @@ def _side_line(g, p0, p1, inward, cell, cfg: ArucoConfig):
     prof = cv2.remap(g, P[..., 0].astype(np.float32), P[..., 1].astype(np.float32),
                      cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
-    # box difference from cumulative sums. D[:, i] = step between samples j[i] and j[i]+1
+    # box difference from cumulative sums
     cs = np.concatenate([np.zeros((len(ts), 1), np.float32), np.cumsum(prof, axis=1)], axis=1)
     j = np.arange(bw - 1, prof.shape[1] - bw)
     D = ((cs[:, j + 1 + bw] - cs[:, j + 1]) - (cs[:, j + 1] - cs[:, j + 1 - bw])) / bw
@@ -145,8 +110,7 @@ def _side_line(g, p0, p1, inward, cell, cfg: ArucoConfig):
 
 
 def refine_corners(gray: np.ndarray, corners: np.ndarray, cells: int, cfg: ArucoConfig = ARUCO):
-    """Corners = where the fitted side lines meet, done twice. cells = bits +
-    border, sets the search width so it stays inside the black border.
+    """Refine the corners by intersecting fitted side lines.
     Returns (corners, "") or (None, reason)."""
     c = corners.astype(np.float64)
     cell = float(np.mean(np.linalg.norm(c - np.roll(c, -1, axis=0), axis=1))) / cells
@@ -181,7 +145,6 @@ def refine_corners(gray: np.ndarray, corners: np.ndarray, cells: int, cfg: Aruco
 
 
 class ArucoReader:
-    """Make one of these and call detect() on each frame."""
 
     def __init__(self, intrinsics: Intrinsics | None = None, cfg: ArucoConfig = ARUCO):
         self.cfg = cfg
@@ -193,7 +156,7 @@ class ArucoReader:
         p.minMarkerDistanceRate = cfg.min_marker_distance_rate
         dicts = [cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, n)) for n in cfg.dictionaries]
         self.detector = cv2.aruco.ArucoDetector(dicts[0], p)
-        # opencv >= 4.11 checks every dictionary in one pass (faster). older: one detector each
+        # opencv >= 4.11 can check all dictionaries in one pass
         self.multi = hasattr(self.detector, "detectMarkersMultiDict")
         if self.multi:
             self.detector.setDictionaries(dicts)
@@ -203,7 +166,7 @@ class ArucoReader:
         self.obj = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]], np.float64)
 
     def _decode(self, img) -> list:
-        """[(corners 4x2, id, dictionary name)] from the opencv detector."""
+        """Returns [(corners 4x2, id, dictionary name)]."""
         if self.multi:
             corners, ids, _, di = self.detector.detectMarkersMultiDict(img)
             if ids is None:
@@ -221,7 +184,6 @@ class ArucoReader:
         return [(c.reshape(4, 2), int(i), n) for c, i, n in zip(corners, ids, names)]
 
     def _intrinsics(self, w, h, intr):
-        """Intrinsics for this frame size (given, set in __init__, or loaded once)."""
         intr = intr or self.intr
         if intr is None:
             if (w, h) not in self._loaded:
@@ -230,11 +192,11 @@ class ArucoReader:
         return intr if (intr.width, intr.height) == (w, h) else intr.for_size(w, h)
 
     def _pose(self, corners, intr) -> Pose | None:
-        """solvePnP on the 4 corners, keeps the IPPE solution with the lower error."""
+        """solvePnP on the 4 corners, keeping the IPPE solution with the lower error."""
         n, rvecs, tvecs, _ = cv2.solvePnPGeneric(self.obj, corners, intr.K, intr.D,
                                                  flags=cv2.SOLVEPNP_IPPE_SQUARE)
         best = None
-        for r, t in zip(rvecs[:n], tvecs[:n]):      # two solutions, keep the better fit
+        for r, t in zip(rvecs[:n], tvecs[:n]):
             proj, _ = cv2.projectPoints(self.obj, r, t, intr.K, intr.D)
             err = float(np.sqrt(np.mean(np.sum((proj.reshape(-1, 2) - corners) ** 2, axis=1))))
             if best is None or err < best.reproj_px:
@@ -242,14 +204,14 @@ class ArucoReader:
         return best
 
     def detect(self, frame: np.ndarray, intr: Intrinsics | None = None) -> ArucoResult:
-        """Find, check and get the pose of every marker in a full BGR (or grey) frame."""
+        """Find, check and get the pose of every marker in a BGR or grey frame."""
         t0 = time.perf_counter()
         cfg = self.cfg
         gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         h, w = gray.shape
         intr = self._intrinsics(w, h, intr)
 
-        # 1-3: find and decode on the small, net-filtered copy
+        # find and decode on the small, net filtered copy
         s = min(1.0, cfg.detect_long_side / float(max(h, w)))
         small = gray if s == 1.0 else cv2.resize(gray, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
         found = []
@@ -266,7 +228,7 @@ class ArucoReader:
             m = MarkerDetection(mid, name, c, side_px=float(sides.mean()))
             markers.append(m)
 
-            # 4: checks
+            # checks
             b = cfg.border_margin_px
             if c.min() < b or c[:, 0].max() > w - 1 - b or c[:, 1].max() > h - 1 - b:
                 m.reason = "touches image border"
@@ -278,8 +240,7 @@ class ArucoReader:
                 m.reason = f"too oblique (sides {sides.max() / sides.min():.1f}:1)"
                 continue
 
-            # 5: refine the corners on the full res frame. If it fails, reject:
-            # the unrefined corners are a few px out and throw the range off
+            # refine the corners on the full res frame
             cells = int(name[5]) + 2                     # bits + black border, 7 for 5x5
             c, why = refine_corners(gray, c, cells, cfg)
             if c is None:
@@ -287,7 +248,7 @@ class ArucoReader:
                 continue
             m.corners = c
 
-            # 6: pose
+            # pose
             m.pose = self._pose(c, intr)
             if m.pose is None:
                 m.reason = "pose: no solution"
@@ -303,7 +264,6 @@ class ArucoReader:
         return ArucoResult(markers, (time.perf_counter() - t0) * 1000.0, intr)
 
 
-# ---- filter over frames ----
 @dataclass
 class ConfirmedMarker:
     """MarkerFilter output for one ID."""
@@ -314,7 +274,7 @@ class ConfirmedMarker:
     distance_m: float | None
 
     def web(self) -> dict | None:
-        """JSON body for POST /api/detections (format from Tichaona's PSD)."""
+        """JSON body for POST /api/detections."""
         if self.position is None:
             return None
         x, y, z = (round(float(v), 3) for v in self.position)
@@ -322,9 +282,8 @@ class ConfirmedMarker:
 
 
 class MarkerFilter:
-    """Confirms a marker once it's seen in `confirm` of the last `window`
-    frames (and within max_age_s), and gives the median of those positions.
-    Stops one-off false IDs getting to the web."""
+    """Confirms a marker once it's seen in `confirm` of the last `window` frames
+    and gives its median position."""
 
     def __init__(self, cfg: ArucoFilterConfig = ARUCO_FILTER, frame: str = ARUCO.web_frame):
         self.cfg = cfg
@@ -332,12 +291,10 @@ class MarkerFilter:
         self.hist: dict[int, deque] = {}          # id: (t, xyz or None) per frame
 
     def reset(self):
-        """Forget every marker."""
         self.hist.clear()
 
     def update(self, result: ArucoResult, t: float | None = None) -> list:
-        """Add this frame's detections. Returns a ConfirmedMarker for every ID
-        still in the window (check .confirmed before using it)."""
+        """Returns a ConfirmedMarker for every ID still in the window."""
         t = time.monotonic() if t is None else t
         seen = {}
         for m in result.valid:                     # same ID twice: keep the bigger one
@@ -358,10 +315,7 @@ class MarkerFilter:
         return out
 
 
-# ---- quick test on its own: python -m taip.aruco SOURCE [--show] ----
 def _main():
-    """Detect markers from the OAK-D or a video/image. Prints the range of each
-    valid marker and the detected/lost messages the web would get."""
     import argparse
 
     from .camera import open_source

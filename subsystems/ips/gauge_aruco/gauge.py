@@ -1,28 +1,3 @@
-"""Pressure gauge reader (0-10 bar dial).
-
-GaugeReader.read() gives one reading per frame from the gauge box (Griffin's
-YOLO box, pixels or normalised). GaugeFilter takes the median of the recent
-readings and decides when we're under 2 bar. Settings for both dial models
-(Bourdon and FESTO) are in config.py.
-
-Steps:
-  1. crop the box and resize it
-  2. guess the dial centre (middle of the crop, or Hough circles if that fails)
-  3. find the ticks and fit an ellipse through their outer ends
-  4. warp the ellipse to a circle so an angled view looks face on (done twice)
-  5. fit the tick angles and work out which tick is 0 bar from the notch and
-     the big/small tick pattern (the 0 tick is hidden under the stop pin)
-  6. find the needle, pick the pointer (the thinner arm) and take its angle
-     where it crosses the tick ring
-  7. angle to bar using the fitted scale
-
-If a step isn't confident the reading comes back invalid with a reason. A
-skipped frame doesn't matter but a wrong value could start the drill, so
-the checks are strict.
-
-Quick test on its own (from the folder holding taip/):
-  python -m taip.gauge oak --show     or   python -m taip.gauge clip.mp4
-"""
 from __future__ import annotations
 
 import math
@@ -36,13 +11,12 @@ import numpy as np
 from .config import GAUGE, GAUGE_FILTER, GAUGE_MODELS, GaugeConfig, GaugeFilterConfig
 
 
-# ---- result types ----
 @dataclass
 class ScaleFit:
     """Fitted dial scale, maps a needle angle to bar."""
     ang_0: float          # angle of the 0 bar tick (deg, 0 = +x, clockwise)
     ang_full: float       # angle of the 10 bar tick
-    deg_per_bar: float    # average, just for display
+    deg_per_bar: float
     n_ticks: int
     rms_deg: float
     tick_angles: np.ndarray   # ticks used, in the rectified image
@@ -68,7 +42,6 @@ class GaugeReading:
     debug: dict = field(default_factory=dict, repr=False)
 
 
-# ---- helpers ----
 def _odd(n: float) -> int:
     """Round to an odd kernel size (at least 3)."""
     n = max(3, int(round(n)))
@@ -76,14 +49,9 @@ def _odd(n: float) -> int:
 
 
 def darkness(gray: np.ndarray, r: float, cfg: GaugeConfig = GAUGE) -> np.ndarray:
-    """How much darker each pixel is than the dial face around it (0 to 1).
-
-    A closing with a kernel bigger than the ticks and needle gives the
-    background (face, glare, shading). Dividing by it means lighting doesn't
-    matter as much as it does with a plain threshold.
-    """
+    """How much darker each pixel is than the dial face around it (0 to 1)."""
     g = cv2.GaussianBlur(gray, (3, 3), 0)
-    # background is smooth so do it at 1/4 res, much faster
+    # background is smooth so work at 1/4 res
     q = 4
     small = cv2.resize(g, (g.shape[1] // q, g.shape[0] // q), interpolation=cv2.INTER_AREA)
     k = _odd(cfg.bg_kernel * r / q)
@@ -91,27 +59,22 @@ def darkness(gray: np.ndarray, r: float, cfg: GaugeConfig = GAUGE) -> np.ndarray
     bg = cv2.morphologyEx(small, cv2.MORPH_CLOSE, ker)
     bg = cv2.resize(bg, (g.shape[1], g.shape[0]), interpolation=cv2.INTER_LINEAR)
     bg = cv2.max(bg, g).astype(np.float32)
-    # already 0 to 1 since g <= bg, so no clip needed
     return (bg - g) / np.maximum(bg, 20.0)
 
 
 def ink_gray(bgr: np.ndarray, cfg: GaugeConfig = GAUGE) -> np.ndarray:
-    """Grey image where coloured print (FESTO's blue psi scale) counts as background,
-    so only black ink and the needle are dark."""
+    """Grey image with coloured print turned to background."""
     if bgr.ndim == 2:
         return bgr
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     if not cfg.ignore_colour:
         return gray
-    # max - min channel, not saturation: near black pixels have noisy saturation
-    # (camera colour cast) but their channels are all low so the difference is small
+    # max - min channel, saturation is too noisy on dark pixels
     b, g, r = cv2.split(bgr)
     chroma = cv2.subtract(cv2.max(cv2.max(b, g), r), cv2.min(cv2.min(b, g), r))
     coloured = chroma > cfg.colour_chroma
     if cfg.colour_blue:
-        # a small or soft dial blurs the thin blue ticks into the white face and
-        # they drop under the chroma limit, then the psi ticks get read as bar
-        # ticks. so anything bluer than the face's own colour cast goes too
+        # also remove anything bluer than the face colour cast
         blue = cv2.subtract(b, cv2.max(g, r)).astype(np.int16)
         face = gray > np.percentile(gray, 70)
         cast = float(np.median(blue[face])) if face.any() else 0.0
@@ -125,21 +88,18 @@ def ink_gray(bgr: np.ndarray, cfg: GaugeConfig = GAUGE) -> np.ndarray:
 
 def drop_arcs(binary: np.ndarray, cx: float, cy: float, rmax: float,
               cfg: GaugeConfig = GAUGE) -> np.ndarray:
-    """Cut circular lines (scale arc, dial edge) out of a mask so ticks that touch
-    them come out as separate blobs. Unwrapped around the centre an arc is a long
-    run along the angle axis and a tick is short."""
+    """Cut circular lines (scale arc, dial edge) out of a tick mask."""
     H, W = 720, max(16, int(rmax))
     pol = cv2.warpPolar(binary * 255, (W, H), (cx, cy), rmax, cv2.WARP_POLAR_LINEAR)
     run = max(3, int(round(cfg.arc_min_deg * H / 360.0)))
-    # widen along the radius first so a slightly off centre (wavy) arc still counts
+    # widen along the radius so slightly off centre arcs still count
     wide = cv2.dilate(pol, np.ones((1, 5), np.uint8))
     arc = cv2.morphologyEx(wide, cv2.MORPH_OPEN, np.ones((run, 1), np.uint8)) & pol
     back = cv2.warpPolar(arc, (binary.shape[1], binary.shape[0]), (cx, cy), rmax,
                          cv2.WARP_POLAR_LINEAR | cv2.WARP_INVERSE_MAP)
-    # the inverse warpPolar leaves whatever was in memory outside rmax, which
-    # made FESTO reads change from run to run on the same frame. clear it
+    # inverse warpPolar leaves garbage outside rmax, clear it
     yy, xx = np.ogrid[:binary.shape[0], :binary.shape[1]]
-    r_ok = rmax * (W - 1) / W                   # last polar column rounds off the edge too
+    r_ok = rmax * (W - 1) / W
     back[(xx - cx) ** 2 + (yy - cy) ** 2 > r_ok * r_ok] = 0
     back = cv2.dilate((back > 0).astype(np.uint8), np.ones((3, 3), np.uint8))
     return binary & (1 - back)
@@ -165,7 +125,6 @@ def bbox_to_px(bbox, shape, normalised: bool | None = None):
     return x0, y0, x1, y1
 
 
-# ---- crop and rough dial position ----
 def crop_gauge(frame, bbox=None, normalised=None, cfg: GaugeConfig = GAUGE):
     """Square crop around the box resized to work_size. Returns (crop, frame->crop affine)."""
     h, w = frame.shape[:2]
@@ -206,7 +165,6 @@ def hough_dials(gray: np.ndarray, cfg: GaugeConfig = GAUGE, n: int = 3):
     return [c for _, c in scored[:n]]
 
 
-# ---- ticks ----
 def find_ticks(dark: np.ndarray, cx: float, cy: float, r: float,
                r_lo: float, r_hi: float, cfg: GaugeConfig = GAUGE):
     """Find the tick marks: dark blobs that are long and point at the centre.
@@ -221,7 +179,7 @@ def find_ticks(dark: np.ndarray, cx: float, cy: float, r: float,
     thr = max(0.10, cfg.tick_thr_scale * _otsu01(dark[in_dial]))
     binary = ((dark > thr) & in_dial).astype(np.uint8)
     if cfg.cut_arcs:
-        # FESTO ticks are joined onto a printed arc and come out as one big blob
+        # FESTO ticks are joined to a printed arc
         binary = drop_arcs(binary, cx, cy, r * r_hi, cfg)
     return _tick_blobs(binary, cx, cy, r, r_lo, r_hi, cfg), binary
 
@@ -233,7 +191,7 @@ def _tick_blobs(binary, cx, cy, r, r_lo, r_hi, cfg):
     if n <= 1:
         return none
 
-    # size and radius checks on every blob at once (cheap, from the stats)
+    # size and radius checks from the stats
     area = stats[:, cv2.CC_STAT_AREA]
     rf = np.hypot(cents[:, 0] - cx, cents[:, 1] - cy) / r
     a_lo, a_hi = cfg.tick_area_lo * r * r, cfg.tick_area_hi * r * r
@@ -242,8 +200,7 @@ def _tick_blobs(binary, cx, cy, r, r_lo, r_hi, cfg):
     if not cand.any():
         return none
 
-    # shape of every candidate blob in one pass over the pixels instead of a
-    # loop per blob (that loop was ~40% of the read time)
+    # blob shape from the pixel covariance, all blobs at once
     idx = np.flatnonzero(binary)
     lab = labels.ravel()[idx]
     sel = cand[lab]
@@ -251,7 +208,7 @@ def _tick_blobs(binary, cx, cy, r, r_lo, r_hi, cfg):
     ys, xs = np.divmod(idx, binary.shape[1])
     dx = xs - cents[lab, 0]
     dy = ys - cents[lab, 1]
-    den = np.maximum(area - 1, 1).astype(np.float64)   # np.cov's n - 1
+    den = np.maximum(area - 1, 1).astype(np.float64)
     sxx = np.bincount(lab, dx * dx, n) / den
     syy = np.bincount(lab, dy * dy, n) / den
     sxy = np.bincount(lab, dx * dy, n) / den
@@ -260,7 +217,7 @@ def _tick_blobs(binary, cx, cy, r, r_lo, r_hi, cfg):
     rt = np.sqrt(((sxx - syy) / 2) ** 2 + sxy ** 2)
     ev0, ev1 = mid - rt, mid + rt
 
-    # outer end of each blob = its pixel furthest from the centre (first one on a tie)
+    # outer end = pixel furthest from the centre
     d = np.hypot(xs - cx, ys - cy)
     o = np.lexsort((-np.arange(len(d)), d, lab))
     last = np.r_[np.nonzero(np.diff(lab[o]))[0], len(o) - 1]
@@ -282,7 +239,7 @@ def _tick_blobs(binary, cx, cy, r, r_lo, r_hi, cfg):
         v1, v2 = (b, e1 - a), (e1 - c, b)
         vx, vy = v1 if abs(v1[0]) + abs(v1[1]) >= abs(v2[0]) + abs(v2[1]) else v2
         nv = math.hypot(vx, vy)
-        if nv == 0:                                     # round blob, sxy = 0 and sxx = syy
+        if nv == 0:                                     # round blob
             vx, vy, nv = 1.0, 0.0, 1.0
         rad_n = max(rf[i] * r, 1e-6)
         if abs((vx * (px - cx) + vy * (py - cy)) / (nv * rad_n)) < cos_align:
@@ -317,8 +274,7 @@ def fit_ellipse(points: np.ndarray, tol: float = 0.06):
 
 
 def ellipse_to_circle(e, out_c: float, out_r: float) -> np.ndarray:
-    """Affine that maps ellipse e to a circle of radius out_r at (out_c, out_c).
-    Keeps the axis directions so up stays up."""
+    """Affine that maps ellipse e to a circle of radius out_r at (out_c, out_c)."""
     (ex, ey), (w, h), ang = e
     t = math.radians(ang)
     u = np.array([[math.cos(t)], [math.sin(t)]])
@@ -341,10 +297,8 @@ def ring_model(points: np.ndarray):
     return ((float(a), float(b)), (2 * rr, 2 * rr), 0.0)
 
 
-# ---- scale fit ----
 def _scale_model(k, u, start, step, harmonic):
-    """Fit u = a + b*k + c*sin(phi) + d*cos(phi) to the ticks (phi = tick angle).
-    The sin/cos part takes up the perspective error left after rectifying."""
+    """Fit u = a + b*k + c*sin(phi) + d*cos(phi) to the ticks (phi = tick angle)."""
     span = (k.max() - k.min()) * step                    # degrees covered by the ticks
     if harmonic and len(k) >= 10 and span >= 160.0:
         ph = np.radians(u + start)
@@ -376,12 +330,7 @@ def _model_pred(coef, k, start):
 
 
 def fit_scale(ticks: np.ndarray, cfg: GaugeConfig = GAUGE) -> tuple[ScaleFit | None, str]:
-    """Fit the tick angles and work out which tick is 0 bar.
-
-    The big gap at the bottom (the notch) shows where the scale starts. If end
-    ticks are missing there are a few possible offsets, chosen using the
-    big/small tick pattern and where the notch is.
-    """
+    """Fit the tick angles and work out which tick is 0 bar."""
     if len(ticks) < cfg.min_ticks:
         return None, f"only {len(ticks)} ticks"
 
@@ -393,8 +342,7 @@ def fit_scale(ticks: np.ndarray, cfg: GaugeConfig = GAUGE) -> tuple[ScaleFit | N
 
     n_total = int(round(cfg.full_scale_bar / cfg.tick_step_bar)) + 1
     step = cfg.sweep_deg / (n_total - 1)
-    # the usual gap between ticks has to fit this model (1 tick, or 2 when only
-    # the big ones were found). a 0.25 bar dial read as 0.5 bar would be garbage
+    # tick spacing has to match this dial model
     rest = np.delete(gaps, gi)
     rest = rest[rest > 1.5]
     if len(rest) == 0:
@@ -403,11 +351,7 @@ def fit_scale(ticks: np.ndarray, cfg: GaugeConfig = GAUGE) -> tuple[ScaleFit | N
     if not any(abs(spacing / m - 1) <= cfg.spacing_tol for m in cfg.spacing_mults):
         return None, f"tick spacing {spacing:.2f} steps, not a {cfg.name} dial"
 
-    # text in the notch (FESTO's "1bar = 0.1MPa") can pass as a few ticks and
-    # split the notch. drop groups of 1-2 ticks with big gaps both sides, about
-    # notch sized together, where a gap isn't a whole number of tick spacings
-    # (real ticks either side of a needle-sized gap are on the spacing). groups
-    # of 3-4 only if they're unevenly spaced inside too, like text is
+    # drop small groups of ticks inside the notch (printed text)
     notch = 360.0 - cfg.sweep_deg
     pitch = spacing * step                              # measured degrees per found tick
 
@@ -452,8 +396,7 @@ def fit_scale(ticks: np.ndarray, cfg: GaugeConfig = GAUGE) -> tuple[ScaleFit | N
         return None, f"only {len(u)} ticks"
     start, u = start + u[0], u - u[0]
 
-    # number the ticks one after another using the measured spacing. just
-    # rounding u/step can be out by a whole tick by the far end of the dial
+    # number the ticks using the measured spacing
     d = np.diff(u)
     local = float(np.median(d[d < 1.5 * step])) if (d < 1.5 * step).any() else step
     local = min(max(local, 0.85 * step), 1.15 * step)
@@ -475,12 +418,10 @@ def fit_scale(ticks: np.ndarray, cfg: GaugeConfig = GAUGE) -> tuple[ScaleFit | N
         return None, f"only {len(u)} ticks after fit"
     b = float(coef[1])
 
-    # which tick is 0 bar? real index = k + o, pick o using
-    #  1. big/small pattern (whole bar ticks are bigger), gives o mod 2
-    #  2. fewest real looking ticks pushed off the ends of the scale
+    # which tick is 0 bar? pick the offset o from the big/small tick pattern,
+    # then the fewest ticks pushed off the ends of the scale
     every = int(round(1.0 / cfg.tick_step_bar))       # ticks per bar
-    # compare each tick to its neighbours instead of using one size threshold,
-    # glare can make all the ticks in one area look smaller
+    # compare each tick to its neighbours, glare can shrink a whole area
     ls = np.log(size)
     votes = np.zeros(len(k))                            # +1 bigger, -1 smaller
     for i in range(len(k)):
@@ -489,8 +430,7 @@ def fit_scale(ticks: np.ndarray, cfg: GaugeConfig = GAUGE) -> tuple[ScaleFit | N
                 d = ls[i] - ls[j]
                 if abs(d) > math.log(1.4):
                     votes[i] += np.sign(d)
-    # uses all the ticks so it only depends on o mod 2
-    big_at = int(round(cfg.big_tick_bar / cfg.tick_step_bar))   # where the big ticks we see sit
+    big_at = int(round(cfg.big_tick_bar / cfg.tick_step_bar))
 
     def parity(o):
         major = ((k + o) % every) == big_at
@@ -501,8 +441,7 @@ def fit_scale(ticks: np.ndarray, cfg: GaugeConfig = GAUGE) -> tuple[ScaleFit | N
             return 0.0                                  # can't tell
         return float(np.mean((votes[decided] > 0) == major[decided]))
     kmin, kmax = int(k.min()), int(k.max())
-    # weight ~1 for ticks on the fitted grid and ~0 for strays (like the
-    # "CL 1.6" text past 10), so dropping strays costs almost nothing
+    # stray ticks off the fitted grid get ~0 weight
     res_all = _model_resid(coef, k, u, start)
     rms0 = float(np.sqrt(np.mean(res_all ** 2)))
     wgt = np.exp(-(res_all / (2.0 * rms0 + 0.3)) ** 2)
@@ -520,9 +459,7 @@ def fit_scale(ticks: np.ndarray, cfg: GaugeConfig = GAUGE) -> tuple[ScaleFit | N
         return None, "can't number the ticks"
     best_o = ties[0]
     if len(ties) > 1:
-        # e.g. only the big ticks found (blurry frame) and the 0 or 10 tick missing:
-        # numbering from either end fits, and they're a whole bar apart. the gauge
-        # is mounted upright, so keep the one whose mid scale points up, if only one does
+        # more than one numbering fits, keep the upright one
         def roll(o):
             mid = float(_model_pred(coef, (n_total - 1) / 2.0 - o, start))
             return ((start + mid - 270.0 + 180.0) % 360.0) - 180.0
@@ -534,10 +471,7 @@ def fit_scale(ticks: np.ndarray, cfg: GaugeConfig = GAUGE) -> tuple[ScaleFit | N
     inside = (kk >= 0) & (kk < n_total)
     if (~inside).sum() > 3:
         return None, f"tick span {kmax - kmin + 1} > {n_total}"
-    # if the gap is a lot bigger than the real notch then the ends of the
-    # scale are missing and we can't trust which tick is 0. when the big/small
-    # pattern clearly fixed it (FESTO: 4 ticks per bar) up to a bar's worth
-    # can be missing, the pattern rules out being a whole bar off
+    # if the gap is much bigger than the notch the scale ends are missing
     ui = u[inside]
     gap_seen = 360.0 - (ui.max() - ui.min())
     gap_true = 360.0 - b * (n_total - 1)
@@ -573,7 +507,6 @@ def angle_to_bar(theta: float, fit: ScaleFit, cfg: GaugeConfig = GAUGE) -> float
     return float(np.interp(raw, fit.table_rel, fit.table_bar))
 
 
-# ---- needle ----
 def _polar(dark, centre, r, n_t=720):
     """Unwrap the darkness map around centre (rows = angle, 0.5 deg each)."""
     n_r = int(r)
@@ -629,17 +562,8 @@ def _width(pol, row, r, lo_r=0.30, hi_r=0.50):
 
 def needle_angle(dark: np.ndarray, c: float, r: float, cfg: GaugeConfig = GAUGE):
     """Needle angle (deg) about the dial centre (c, c) in the rectified image.
-
-      1. axis = darkest line through the middle of the dial (pointer + tail)
-      2. fit a line to each arm on its own. the needle sits a few mm off the
-         dial so at an angle the pivot isn't exactly at the centre
-      3. decide which arm is the pointer (thinner, or longer)
-      4. fine angle from a polar unwrap about the pivot
-      5. reading = where the pointer crosses the tick ring, i.e. the tip
-         against the ticks like reading it by eye
     Returns theta, pointer reach, tail reach, spread, polar image, how the
-    pointer was picked, width ratio.
-    """
+    pointer was picked, width ratio."""
     n_t = 720
     pol0 = _polar(dark, (c, c), r, n_t)
     n_r = pol0.shape[1]
@@ -674,16 +598,14 @@ def needle_angle(dark: np.ndarray, c: float, r: float, cfg: GaugeConfig = GAUGE)
                 pivot, direc = foot, v
         pol = _polar(dark, pivot, r, n_t)
         row = int(round(math.degrees(math.atan2(direc[1], direc[0])) % 360.0 * 2)) % n_t
-        # move to the darkest row nearby, the fit can be slightly off a thin pointer
+        # snap to the darkest row nearby
         near = (np.arange(-4, 5) + row) % n_t
         mid = pol[near, int(0.3 * n_r):int(0.6 * n_r)].mean(axis=1)
         row = int(near[np.argmax(mid)])
         arms.append((_reach(pol, row, cfg.needle_inner[0], gap), row, pol, pivot,
                      _width(pol, row, r)))
 
-    # pointer vs tail: the tail is a wide counterweight so the thinner arm is
-    # the pointer. if they're about the same width use the one that reaches
-    # further (that on its own fails when the tail lines up with the 10)
+    # pointer is the thinner arm, or the longer one if the widths are similar
     wa, wb = arms[0][4], arms[1][4]
     ratio = max(wa, wb) / max(min(wa, wb), 1e-6) if np.isfinite(wa) and np.isfinite(wb) else 1.0
     if ratio >= cfg.needle_width_ratio:
@@ -722,16 +644,8 @@ def needle_angle(dark: np.ndarray, c: float, r: float, cfg: GaugeConfig = GAUGE)
     return theta, rp, rt, spread, pol, decided, ratio
 
 
-# ---- reader ----
 class GaugeReader:
-    """Reads the gauge one frame at a time.
-
-    Tries each dial model's settings (Bourdon, FESTO) on the box. The tick
-    spacing check means each one only reads its own dial. The model that read
-    last time goes first and the others are skipped if it reads again, which
-    halves the time. If two models both read and don't agree the frame is
-    invalid. Which model read last is the only thing kept between frames.
-    """
+    """Reads the gauge one frame at a time, trying each dial model's settings."""
 
     def __init__(self, cfg: GaugeConfig | None = None, models=GAUGE_MODELS):
         self.models = (cfg,) if cfg is not None else tuple(models)
@@ -740,8 +654,7 @@ class GaugeReader:
 
     def read(self, frame: np.ndarray, bbox=None, normalised: bool | None = None,
              debug: bool = False) -> GaugeReading:
-        """Read the gauge inside bbox (whole frame if None). debug=True keeps the
-        intermediate images in reading.debug for the figures."""
+        """Read the gauge inside bbox (whole frame if None)."""
         t0 = time.perf_counter()
         order = sorted(self.models, key=lambda c: c.name != self.last_model)
         res = []
@@ -771,14 +684,12 @@ class GaugeReader:
         return out
 
     def _read(self, frame, bbox, normalised, debug, cfg) -> GaugeReading:
-        """Steps 1-7 from the top of the file with one model's settings."""
+        """Read the gauge with one model's settings."""
         work, f2w = crop_gauge(frame, bbox, normalised, cfg)
         if work is None:
             return GaugeReading(False, reason="empty crop")
         gray = ink_gray(work, cfg)
-        # first pass: look for ticks around a guessed centre with a wide band.
-        # try the middle of the crop first since the YOLO box is centred on the
-        # gauge, only use hough circles if that doesn't find many (box off centre)
+        # first pass: ticks around the crop centre, hough circles if that fails
         h, w = gray.shape[:2]
         dark1 = darkness(gray, 0.4 * min(h, w), cfg)
 
@@ -803,9 +714,7 @@ class GaugeReader:
                                 debug={"work": work} if debug else {})
         e = ring_model(t1[:, 1:3])
 
-        # rectify: warp the tick ellipse to a circle of radius R and find the
-        # ticks in a wide band. map them back, refit the ellipse, and warp
-        # again with a tight band
+        # warp the tick ellipse to a circle, refit and warp again
         R = float(cfg.rect_radius)
         S = int(2.3 * R)
         C = S / 2.0
@@ -828,15 +737,12 @@ class GaugeReader:
             Ainv = cv2.invertAffineTransform(A)
             e = ring_model(ticks[:, 1:3] @ Ainv[:, :2].T + Ainv[:, 2])
 
-        # the tick ring has to be inside the crop. a box that's slipped off the
-        # gauge (tracking after the camera moved) cuts off part of the pointer,
-        # and then the tail can win and the reading comes out ~half a dial wrong
+        # the tick ring has to be inside the crop
         (ex, ey), (ew, eh), _ = e
         rr = max(ew, eh) / 2
         if ex - rr < 0 or ey - rr < 0 or ex + rr > w or ey + rr > h:
             return GaugeReading(False, reason="dial cut off by the box")
-        # too few pixels per tick and the 0 tick gets picked wrong (reads come
-        # out 0.5 bar off), so reject small dials instead of guessing
+        # reject dials too small to read reliably
         ring_px = rr / f2w[0, 0]
         if ring_px < cfg.min_ring_px:
             return GaugeReading(False, reason=f"dial too small ({ring_px:.0f} px)", n_ticks=len(ticks))
@@ -849,9 +755,7 @@ class GaugeReader:
 
         dark_n = dark
         if cfg.ignore_colour and work.ndim == 3:
-            # needle with the blue taken out but the mask not grown: growing it cuts
-            # gaps in the pointer where it crosses the blue scale, and leaving the blue
-            # in lets the tail run on into the psi print. either way the tail can win
+            # needle uses the colour mask without growing it
             plain = cv2.warpAffine(ink_gray(work, replace(cfg, colour_grow=1)), A, (S, S),
                                    flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
             dark_n = darkness(plain, R, cfg)
@@ -897,7 +801,6 @@ class GaugeReader:
         return GaugeReading(True, bar=float(bar), confidence=float(conf), **base)
 
 
-# ---- filtering + drill trigger (REQ-F-09) ----
 @dataclass
 class FilteredGauge:
     """GaugeFilter output for one frame."""
@@ -907,19 +810,14 @@ class FilteredGauge:
     below_count: int
 
     def web(self) -> dict | None:
-        """JSON body for POST /api/detections (format from Tichaona's PSD).
-        None until the filter has enough readings."""
+        """JSON body for POST /api/detections, None until there are enough readings."""
         if self.bar is None:
             return None
         return {"target": "gauge", "value": round(float(self.bar), 2), "unit": "bar"}
 
 
 class GaugeFilter:
-    """Median of recent readings plus the under-2-bar check for the drill.
-
-    `below` only goes True after `confirm` filtered values in a row are under
-    the threshold, so one bad frame can't start the drill.
-    """
+    """Median of recent readings and the under 2 bar check for the drill."""
 
     def __init__(self, cfg: GaugeFilterConfig = GAUGE_FILTER):
         self.cfg = cfg
@@ -934,8 +832,7 @@ class GaugeFilter:
         self.latched = False
 
     def update(self, reading: GaugeReading, t: float | None = None) -> FilteredGauge:
-        """Add this frame's reading (invalid ones are just skipped) and return the
-        filtered value."""
+        """Add this frame's reading and return the filtered value."""
         t = time.monotonic() if t is None else t
         while self.buf and t - self.buf[0][0] > self.cfg.max_age_s:
             self.buf.popleft()
@@ -952,7 +849,6 @@ class GaugeFilter:
         return FilteredGauge(med, len(self.buf), self.latched, self.below_count)
 
 
-# ---- bbox helpers (stand in for Griffin's YOLO box when there isn't one) ----
 def bbox_from_reading(rd: GaugeReading, grow: float = 1.35):
     """Pixel box around the dial from a previous reading, for tracking between frames."""
     if rd.rect_to_frame is None:
@@ -965,18 +861,13 @@ def bbox_from_reading(rd: GaugeReading, grow: float = 1.35):
 
 
 def locate_gauge(frame: np.ndarray, reader: "GaugeReader | None" = None, long_side: int = 640):
-    """Find the gauge anywhere in the frame. Returns a pixel box or None.
-
-    Hough circles on a small copy, try reading each one and keep the one with
-    the most ticks. Only used for testing videos without YOLO.
-    """
+    """Find the gauge anywhere in the frame without YOLO. Returns a pixel box or None."""
     reader = reader or GaugeReader()
     h, w = frame.shape[:2]
     s = min(1.0, long_side / float(max(h, w)))
     small = cv2.resize(frame, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
     g = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 1.5)
     side = min(g.shape)
-    # HOUGH_GRADIENT_ALT so straight edges (monitor bezel etc) don't win.
     # start strict and loosen until something reads as a gauge
     best, best_score, tried = None, 0.0, []
     for p2 in (0.85, 0.75, 0.6, 0.45):
@@ -1001,10 +892,7 @@ def locate_gauge(frame: np.ndarray, reader: "GaugeReader | None" = None, long_si
     return best
 
 
-# ---- quick test on its own: python -m taip.gauge SOURCE [--show] ----
 def _main():
-    """Read the gauge from the OAK-D or a video/image and print each reading.
-    Uses Griffin's box if a blob is given, otherwise finds the dial itself."""
     import argparse
 
     from .camera import open_source
@@ -1032,7 +920,7 @@ def _main():
             bbox = locate_gauge(frame, reader)
         rd = reader.read(frame, bbox) if bbox is not None else GaugeReading(False, reason="no gauge found")
         f = filt.update(rd, t)
-        # track the dial between frames like the processor does
+        # track the dial between frames
         if rd.valid:
             track, t_good = bbox_from_reading(rd), t
         elif t - t_good > 0.5:

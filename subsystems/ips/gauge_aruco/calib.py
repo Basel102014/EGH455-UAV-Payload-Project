@@ -1,9 +1,3 @@
-"""Camera intrinsics.
-
-On the Pi these are the OAK-D factory values (tools/intrinsics.py). Otherwise
-a pinhole model from the HFOV is used. K depends on resolution so always get
-it for the size of the frame you're processing.
-"""
 from __future__ import annotations
 
 import json
@@ -18,8 +12,7 @@ from .config import CAMERA, CameraConfig
 
 log = logging.getLogger(__name__)
 
-# folder that holds the taip package. relative paths in the config are taken
-# from here, so it doesn't matter where main.py is started from
+# config paths are relative to this folder
 PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -33,20 +26,18 @@ class Intrinsics:
     width: int
     height: int
     dist: tuple = (0.0, 0.0, 0.0, 0.0, 0.0)
-    source: str = "approx"           # oakd-factory / approx / checkerboard / synthetic
+    source: str = "approx"
 
     @property
     def K(self) -> np.ndarray:
-        """3x3 camera matrix for OpenCV."""
         return np.array([[self.fx, 0, self.cx], [0, self.fy, self.cy], [0, 0, 1]], np.float64)
 
     @property
     def D(self) -> np.ndarray:
-        """Distortion coefficients for OpenCV."""
         return np.asarray(self.dist, np.float64).reshape(-1, 1)
 
     def for_size(self, width: int, height: int) -> "Intrinsics":
-        """Scale to another resolution. Only works if the aspect ratio is the same."""
+        """Scale to another resolution (same aspect ratio only)."""
         if (width, height) == (self.width, self.height):
             return self
         sx, sy = width / self.width, height / self.height
@@ -65,7 +56,7 @@ class Intrinsics:
 
     @staticmethod
     def from_json(path: str) -> "Intrinsics":
-        """Load the file written by to_json() / tools/intrinsics.py."""
+        """Load intrinsics saved by to_json()."""
         with open(path) as fh:
             d = json.load(fh)
         K = d["K"]
@@ -73,14 +64,12 @@ class Intrinsics:
                           tuple(float(v) for v in d.get("dist", [0] * 5)), d.get("source", "json"))
 
     def to_json(self, path: str):
-        """Save K, dist and the image size."""
         with open(path, "w") as fh:
             json.dump({"K": self.K.tolist(), "dist": list(self.dist), "width": self.width,
                        "height": self.height, "source": self.source}, fh, indent=2)
 
 
 def intrinsics_path(cfg: CameraConfig = CAMERA, root: str | None = None) -> str:
-    """Full path of the intrinsics json."""
     path = cfg.intrinsics_json
     if os.path.isabs(path):
         return path
@@ -93,6 +82,5 @@ def load_intrinsics(width: int, height: int, cfg: CameraConfig = CAMERA,
     path = intrinsics_path(cfg, root)
     if os.path.exists(path):
         return Intrinsics.from_json(path).for_size(width, height)
-    # range is only as good as fx, so make it obvious on the robot
     log.warning("no intrinsics at %s, using HFOV %.0f deg estimate", path, cfg.hfov_deg)
     return Intrinsics.approx(width, height, cfg.hfov_deg)

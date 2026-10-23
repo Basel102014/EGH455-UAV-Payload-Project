@@ -1,23 +1,3 @@
-"""TaipProcessor: runs all of Person B's processing (ArUco + gauge + valve
-messages) on one frame. This is the only thing the group's IPS thread needs.
-
-    from taip.processor import TaipProcessor
-    proc = TaipProcessor()                 # once, inside the IPS thread
-    res = proc.process(frame, dets)        # every frame. dets = Griffin's boxes (or [])
-    res.web()                              # messages for /api/detections, usually none
-    res.drill_ok                           # IF-08 flag, gauge confirmed under 2 bar
-    res.draw(frame)                        # overlay frame for the web feed / LCD
-    proc.reset_gauge()                     # when landing is confirmed, see below
-
-Not thread safe, so make one per thread. The only I/O is reading the
-intrinsics file once. Sending the messages is router.py's job, and ANDing
-drill_ok with 'landed' is the main loop's job (not TAIP's).
-
-The brief says the gauge is read once the UAV has landed, so the main loop
-should call reset_gauge() when it confirms the landing. Otherwise a pass by
-the monitor in flight while it shows < 2 bar would already have latched
-drill_ok.
-"""
 from __future__ import annotations
 
 import time
@@ -42,11 +22,11 @@ class TaipResult:
     gauge: GaugeReading | None = None          # None if no gauge box this frame
     gauge_filtered: FilteredGauge | None = None
     gauge_bbox: tuple | None = field(default=None, repr=False)   # pixels
-    detections: list = field(default_factory=list, repr=False)   # Griffin's boxes this frame
+    detections: list = field(default_factory=list, repr=False)   # YOLO boxes this frame
     valve_state: str | None = None             # latest confirmed "open" / "closed", None = no valve
     valve_states: list = field(default_factory=list)   # every valve currently detected
     drill_ok: bool = False                     # gauge confirmed under 2 bar (latched)
-    events: list = field(default_factory=list)  # web messages from this frame, often none
+    events: list = field(default_factory=list)  # web messages from this frame
     ms: float = 0.0
 
     @property
@@ -60,7 +40,7 @@ class TaipResult:
         return None if self.gauge_filtered is None else self.gauge_filtered.bar
 
     def web(self) -> list:
-        """Bodies for POST /api/detections from this frame (usually none)."""
+        """Bodies for POST /api/detections from this frame."""
         return list(self.events)
 
     def draw(self, frame: np.ndarray) -> np.ndarray:
@@ -76,13 +56,8 @@ class TaipResult:
 
 
 class TaipProcessor:
-    """Holds the ArUco + gauge readers and filters for one camera stream.
-
-    search_gauge=True finds the gauge without YOLO (Hough circles, then tracks
-    it from the last good reading). It's slow, so only use it for videos and
-    --mock runs, or the OAK-D before Griffin's blob is ready. On the robot
-    Griffin's box is used instead.
-    """
+    """ArUco and gauge readers and filters for one camera stream.
+    search_gauge=True finds the gauge without YOLO (slow, for testing only)."""
 
     def __init__(self, intrinsics: Intrinsics | None = None, search_gauge: bool = False,
                  search_every_s: float = 1.0, track_hold_s: float = 0.5):
@@ -94,24 +69,21 @@ class TaipProcessor:
         self.gauge = GaugeReader()
         self.gauge_filter = GaugeFilter()
         self.search_gauge = search_gauge
-        self.search_every_s = search_every_s   # full frame search is slow, don't run it every frame
+        self.search_every_s = search_every_s
         self.track_hold_s = track_hold_s       # keep the tracked box through bad frames for this long
         self._track = None                     # px box from the last valid gauge reading
-        self._track_t = float("-inf")          # when that reading was
+        self._track_t = float("-inf")
         self._last_search = float("-inf")
 
     def reset(self):
-        """Clear all the filters (new flight). Also clears the drill latch and
-        drops detected markers/valves without sending 'lost'."""
+        """Clear all the filters, including the drill latch."""
         self.marker_filter.reset()
         self.marker_switch.reset()
         self.valve_switch.reset()
         self.reset_gauge()
 
     def reset_gauge(self):
-        """Clear only the gauge readings and the drill latch. Call this when the
-        UAV has landed so drill_ok only comes from readings taken on the pad.
-        ArUco and valve tracking carry on as normal."""
+        """Clear the gauge readings and drill latch (call on landing)."""
         self.gauge_filter.reset()
         self.gauge_reporter.reset()
         self._track = None
@@ -119,8 +91,7 @@ class TaipProcessor:
         self._last_search = float("-inf")
 
     def _find_gauge(self, frame, gauge_bbox, t):
-        """Pixel box to read the gauge in: Griffin's box if there is one, else
-        the tracked/searched box when search_gauge is on, else None."""
+        """Pixel box to read the gauge in, or None."""
         if gauge_bbox is not None:
             return bbox_to_px(gauge_bbox, frame.shape)
         if not self.search_gauge:
@@ -132,14 +103,7 @@ class TaipProcessor:
 
     def process(self, frame: np.ndarray, detections=None, t: float | None = None,
                 read_gauge: bool = True, gauge_bbox=None) -> TaipResult:
-        """Process one full BGR frame.
-
-        detections: Griffin's boxes for this frame (list of Detection), or None.
-        t: timestamp in seconds, defaults to time.monotonic().
-        read_gauge: False skips the gauge (it's the slow part).
-        gauge_bbox: (xmin, ymin, xmax, ymax), normalised or px. Overrides the
-        'gauge' box from detections.
-        """
+        """Process one BGR frame. gauge_bbox overrides the gauge box from detections."""
         t0 = time.perf_counter()
         t = time.monotonic() if t is None else t
         detections = list(detections or [])
@@ -167,12 +131,8 @@ class TaipProcessor:
                           ms=(time.perf_counter() - t0) * 1000.0)
 
     def process_gauge(self, frame: np.ndarray, gauge_bbox=None, t: float | None = None):
-        """Only the gauge part of process(): read, filter, report.
-        Returns (reading or None, FilteredGauge, px box or None, events).
-
-        It only touches the gauge state, so it can run on a worker thread while
-        process(read_gauge=False) carries on with ArUco on the main one.
-        Don't run two of these at once, or this alongside reset_gauge()."""
+        """Read, filter and report the gauge only.
+        Returns (reading or None, FilteredGauge, px box or None, events)."""
         t = time.monotonic() if t is None else t
         rd = None
         bbox = self._find_gauge(frame, gauge_bbox, t)
@@ -182,10 +142,9 @@ class TaipProcessor:
                 if rd.valid:
                     self._track, self._track_t = bbox_from_reading(rd), t
                 elif t - self._track_t > self.track_hold_s:
-                    # one bad frame shouldn't lose the gauge, but drop it
-                    # after a while in case it has really gone
+                    # lost the gauge for too long
                     self._track = None
-        # update even with no box so old readings age out of the median
+        # update even with no box so old readings age out
         filt = self.gauge_filter.update(rd or GaugeReading(False, reason="no gauge box"), t)
         return rd, filt, bbox, self.gauge_reporter.update(filt, t)
 

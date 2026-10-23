@@ -1,5 +1,3 @@
-"""Draws the TAIP results onto frames (web feed, LCD and report figures).
-These all draw in place on the frame passed in."""
 from __future__ import annotations
 
 import math
@@ -66,9 +64,7 @@ def draw_gauge(frame: np.ndarray, rd: GaugeReading, filtered=None, bbox=None) ->
 
 
 def draw_aruco(frame: np.ndarray, result, intr, confirmed=None) -> np.ndarray:
-    """Marker outlines, pose axes and x/y/z. Rejected markers are grey with
-    the reason. If confirmed (from MarkerFilter) is given, the filtered
-    position is shown instead of the raw one."""
+    """Marker outlines, pose axes and x, y, z."""
     th = max(2, frame.shape[0] // 400)
     scale = max(0.5, frame.shape[0] / 1400)
     conf = {c.marker_id: c for c in (confirmed or [])}
@@ -103,8 +99,7 @@ def draw_aruco(frame: np.ndarray, result, intr, confirmed=None) -> np.ndarray:
 
 
 def draw_detections(frame: np.ndarray, detections, valve_states=()) -> np.ndarray:
-    """Griffin's boxes with label and confidence (valves green = open, red =
-    closed), plus the confirmed valve states in the top left."""
+    """Detection boxes and confirmed valve states."""
     h, w = frame.shape[:2]
     th = max(2, h // 400)
     scale = max(0.5, h / 1400)

@@ -1,17 +1,3 @@
-"""Turns per-frame results into web messages, so the web isn't sent the same
-thing 30 times a second.
-
-MarkerSwitch   per ArUco ID: 'detected' once when confirmed, a quiet
-               'position' every update_s (for the HLO-M-3 log), 'lost' after
-               hold_s with no confirm
-ValveSwitch    per valve: 'detected' once it's in 3 of the last 5 frames,
-               'changed' when open/closed flips, 'lost' after hold_s
-GaugeReporter  filtered gauge value when it first appears, then only when it
-               moves (at most once a second)
-
-The hold time stops the switches flickering. Behind the net `confirmed` drops
-in and out every few frames, but each confirm resets the timer.
-"""
 from __future__ import annotations
 
 import math
@@ -23,7 +9,6 @@ from .detections import VALVE_STATE
 
 
 def _xyz(c) -> dict:
-    """Rounded x, y, z of a ConfirmedMarker."""
     body = c.web()
     return {"x": body["x"], "y": body["y"], "z": body["z"]}
 
@@ -33,12 +18,11 @@ class MarkerSwitch:
 
     def __init__(self, cfg: MarkerSwitchConfig = MARKER_SWITCH):
         self.cfg = cfg
-        self.last_seen: dict[int, float] = {}    # id: time last confirmed (switch is up)
+        self.last_seen: dict[int, float] = {}    # id: time last confirmed
         self.last_sent: dict[int, float] = {}    # id: time x, y, z last sent
 
     @property
     def detected(self) -> list:
-        """IDs whose switch is up."""
         return sorted(self.last_seen)
 
     def reset(self):
@@ -47,8 +31,7 @@ class MarkerSwitch:
         self.last_sent.clear()
 
     def update(self, confirmed: list, t: float) -> list:
-        """confirmed: ConfirmedMarker list from this frame (TaipResult.confirmed).
-        Returns the messages to POST, possibly none."""
+        """Returns the messages to send for this frame."""
         out = []
         for c in confirmed:
             mid = int(c.marker_id)
@@ -76,14 +59,12 @@ class GaugeReporter:
         self.reset()
 
     def reset(self):
-        """Forget what was last sent."""
         self.last_bar: float | None = None
         self.last_t = float("-inf")
         self.last_below = False
 
     def update(self, filtered, t: float) -> list:
-        """filtered: FilteredGauge or None. Returns [] or [gauge message].
-        The value that trips the drill flag is always sent straight away."""
+        """Returns [] or [gauge message]. Always sends when the drill flag trips."""
         if filtered is None or filtered.bar is None:
             return []
         tripped = filtered.below and not self.last_below
@@ -96,23 +77,20 @@ class GaugeReporter:
 
 
 class _ValveTrack:
-    """One valve being followed between frames."""
 
     def __init__(self, vid: int, centre, window: int):
         self.id = vid
         self.centre = centre
         self.hist: deque = deque(maxlen=window)   # (state or None, confidence) per frame
         self.state: str | None = None             # confirmed state, None = not detected yet
-        self.last_seen = float("-inf")            # last confirm
+        self.last_seen = float("-inf")
 
 
 def _centre(b):
-    """Centre of a box (x0, y0, x1, y1)."""
     return ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0)
 
 
 def _iou(a, b):
-    """Intersection over union of two boxes."""
     w = min(a[2], b[2]) - max(a[0], b[0])
     h = min(a[3], b[3]) - max(a[1], b[1])
     if w <= 0 or h <= 0:
@@ -122,13 +100,7 @@ def _iou(a, b):
 
 
 class ValveSwitch:
-    """Detected / changed / lost messages for each valve in view.
-
-    Each valve gets its own track, matched between frames by box centre, so
-    an open and a closed valve in the same shot are two targets. Open and
-    closed boxes overlapping on the same valve count once (the more confident
-    one). The body is Tichaona's {"target": "valve", "state", "confidence"}
-    plus "event" and "valve_id"."""
+    """Detected / changed / lost messages for each valve, tracked by box centre."""
 
     def __init__(self, cfg: ValveSwitchConfig = VALVE_SWITCH):
         self.cfg = cfg
@@ -141,7 +113,6 @@ class ValveSwitch:
 
     @property
     def states(self) -> list:
-        """Confirmed states of the valves currently detected."""
         return [tr.state for tr in self.tracks if tr.state is not None]
 
     @property
@@ -161,7 +132,7 @@ class ValveSwitch:
         return keep
 
     def update(self, detections, t: float) -> list:
-        """detections: Griffin's boxes this frame. Returns the messages to POST."""
+        """Returns the messages to send for this frame."""
         free = list(self.tracks)
         hits = {}
         for d in self._boxes(detections):
